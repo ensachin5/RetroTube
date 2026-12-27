@@ -14,6 +14,9 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     },
   });
   response.headers.set("X-Request-Id", requestId);
+  response.headers.set("X-Content-Type-Options", "nosniff");
+  response.headers.set("X-Frame-Options", "DENY");
+  response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   return response;
 }
 

@@ -20,7 +20,7 @@ for (let i = 0; i < 256; i++) {
   CRC_TABLE[i] = c >>> 0;
 }
 
-export function crc32(buf: Buffer | Uint8Array, prev = 0): number {
+function crc32(buf: Buffer | Uint8Array, prev = 0): number {
   if (typeof zlib.crc32 === "function") {
     return zlib.crc32(buf, prev);
   }

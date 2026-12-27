@@ -2,35 +2,23 @@ import { getEnv } from "@/lib/env";
 import { AppError, ERROR_CODES } from "@/lib/errors";
 import { runSpawnedCommand } from "./process.util";
 
+function parseOutTimeProgress(trimmed: string, durationSec: number): number | null {
+  const match = /^out_time_(?:us|ms)=(\d+)$/.exec(trimmed);
+  if (!match?.[1]) return null;
+  const outTimeUs = Number(match[1]);
+  if (!Number.isFinite(outTimeUs) || outTimeUs < 0) return null;
+  const pct = (outTimeUs / (durationSec * 1_000_000)) * 100;
+  return Math.max(0, Math.min(100, pct));
+}
+
 export function parseFfmpegProgressLine(
   line: string,
   durationSec: number,
 ): number | null {
   if (durationSec <= 0) return null;
-
-  const usMatch = /^out_time_us=(\d+)$/.exec(line.trim());
-  if (usMatch && usMatch[1]) {
-    const outTimeUs = Number(usMatch[1]);
-    if (Number.isFinite(outTimeUs) && outTimeUs >= 0) {
-      const pct = (outTimeUs / (durationSec * 1_000_000)) * 100;
-      return Math.max(0, Math.min(100, pct));
-    }
-  }
-
-  const msMatch = /^out_time_ms=(\d+)$/.exec(line.trim());
-  if (msMatch && msMatch[1]) {
-    const outTimeMs = Number(msMatch[1]);
-    if (Number.isFinite(outTimeMs) && outTimeMs >= 0) {
-      const pct = (outTimeMs / (durationSec * 1_000_000)) * 100;
-      return Math.max(0, Math.min(100, pct));
-    }
-  }
-
-  if (line.trim() === "progress=end") {
-    return 100;
-  }
-
-  return null;
+  const trimmed = line.trim();
+  if (trimmed === "progress=end") return 100;
+  return parseOutTimeProgress(trimmed, durationSec);
 }
 
 function buildAudioTranscodeArgs(
@@ -167,6 +155,77 @@ export const ffmpegService = {
         code: ERROR_CODES.FFMPEG_FAILED,
         status: 500,
         message: "ffmpeg failed while merging video and audio streams.",
+        details: result.stderr ? { stderr: result.stderr.slice(-500) } : undefined,
+      });
+    }
+  },
+
+  async enhanceVideoQuality(params: {
+    inputPath: string;
+    outputPath: string;
+    durationSec: number;
+    signal?: AbortSignal;
+    onProgress?: (pct: number) => void;
+  }): Promise<void> {
+    const env = getEnv();
+    const args = [
+      "-y",
+      "-threads",
+      "0",
+      "-i",
+      params.inputPath,
+      "-vf",
+      "hqdn3d=1.5:1.5:6:6,scale=-2:1080:flags=lanczos,unsharp=5:5:0.75:5:5:0.0",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "fast",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-movflags",
+      "+faststart",
+      "-progress",
+      "pipe:1",
+      "-nostats",
+      params.outputPath,
+    ];
+
+    const result = await runSpawnedCommand({
+      command: env.FFMPEG_PATH,
+      args,
+      timeoutMs: env.YTDLP_DOWNLOAD_TIMEOUT_MS,
+      signal: params.signal,
+      onStdoutLine: (line) => {
+        const pct = parseFfmpegProgressLine(line, params.durationSec);
+        if (pct !== null) params.onProgress?.(pct);
+      },
+    });
+
+    if (result.aborted) {
+      throw new AppError({
+        code: ERROR_CODES.JOB_CANCELLED,
+        status: 499,
+        message: "Video enhancement job was cancelled.",
+      });
+    }
+    if (result.timedOut) {
+      throw new AppError({
+        code: ERROR_CODES.TIMEOUT,
+        status: 504,
+        message: "Video enhancement timed out.",
+      });
+    }
+    if (result.code !== 0) {
+      throw new AppError({
+        code: ERROR_CODES.FFMPEG_FAILED,
+        status: 500,
+        message: "ffmpeg failed while enhancing video quality.",
         details: result.stderr ? { stderr: result.stderr.slice(-500) } : undefined,
       });
     }

@@ -60,6 +60,32 @@ export interface FetchWorkspaceProps {
 }
 
 const clientFetchCache = new Map<string, FetchVideoResponseDto>();
+const SESSION_CACHE_PREFIX = "retrotube_fetch_v1:";
+
+function readCachedFetch(url: string): FetchVideoResponseDto | null {
+  const mem = clientFetchCache.get(url);
+  if (mem) return mem;
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(`${SESSION_CACHE_PREFIX}${url}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as FetchVideoResponseDto;
+    clientFetchCache.set(url, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedFetch(url: string, payload: FetchVideoResponseDto): void {
+  clientFetchCache.set(url, payload);
+  if (typeof window === "undefined") return;
+  try {
+    sessionStorage.setItem(`${SESSION_CACHE_PREFIX}${url}`, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
   const [lastSubmittedUrl, setLastSubmittedUrl] = useState(initialUrl);
@@ -105,6 +131,7 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
   } | null>(null);
 
   const autoFetchedInitialRef = useRef(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
   const videoGrouped = useMemo(
     () => groupVideoFormatsByResolution(result?.videoFormats ?? []),
@@ -147,11 +174,15 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
       }
     };
 
-    const cached = clientFetchCache.get(trimmedUrl);
+    const cached = readCachedFetch(trimmedUrl);
     if (cached) {
       applyPayload(cached);
       return;
     }
+
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
 
     setFetching(true);
 
@@ -160,6 +191,7 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url: trimmedUrl }),
+        signal: controller.signal,
       });
 
       const payload = (await response.json()) as FetchVideoResponseDto & ApiErrorPayload;
@@ -172,15 +204,20 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
         return;
       }
 
-      clientFetchCache.set(trimmedUrl, payload);
+      writeCachedFetch(trimmedUrl, payload);
       applyPayload(payload);
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
       setFetchError({
         code: "INTERNAL_ERROR",
         message: "Network error while contacting RetroTube server.",
       });
     } finally {
-      setFetching(false);
+      if (fetchAbortRef.current === controller) {
+        setFetching(false);
+      }
     }
   }, []);
 
@@ -257,38 +294,62 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
     }
   }, [handleFetch, initialUrl]);
 
+  const resolveDirectDownloadMeta = (action: SelectedAction) => {
+    if (action.kind === "video") {
+      return {
+        formatSelector: action.format.formatId,
+        container: action.format.recommendedContainer,
+        targetBitrateKbps: null,
+        formatId: action.format.id,
+        bytesSent: action.format.filesizeBytes ?? 0,
+      };
+    }
+    if (action.kind === "audio") {
+      return {
+        formatSelector: action.format.formatId,
+        container: action.format.container,
+        targetBitrateKbps: action.format.bitrateKbps ?? null,
+        formatId: action.format.id,
+        bytesSent: action.format.filesizeBytes ?? 0,
+      };
+    }
+    return {
+      formatSelector: "bestaudio",
+      container: action.preset.targetContainer,
+      targetBitrateKbps: action.preset.bitrateKbps,
+      formatId: null,
+      bytesSent: 0,
+    };
+  };
+
+  const triggerAnchorDownload = (directUrl: string, outputFilename: string) => {
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = directUrl;
+      anchor.download = outputFilename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      setTimeout(() => anchor.remove(), 100);
+    } catch {
+      // Fallback handled by the on-screen "Save File" button
+    }
+  };
+
   const handleDirectDownload = (action: SelectedAction) => {
     if (!result) return;
-    const formatSelector =
-      action.kind === "video"
-        ? action.format.formatId
-        : action.kind === "audio"
-          ? action.format.formatId
-          : "bestaudio";
-    const container =
-      action.kind === "video"
-        ? action.format.recommendedContainer
-        : action.kind === "audio"
-          ? action.format.container
-          : action.preset.targetContainer;
-
+    const meta = resolveDirectDownloadMeta(action);
     const safeTitle = result.video.title.replace(/[/\\?%*:|"<>]/g, "_");
-    const outputFilename = `${safeTitle}.${container}`;
-    const directUrl = `/api/download/direct?v=${encodeURIComponent(result.video.youtubeId)}&format=${encodeURIComponent(formatSelector)}&container=${encodeURIComponent(container)}&title=${encodeURIComponent(result.video.title)}`;
+    const outputFilename = `${safeTitle}.${meta.container}`;
+    const directUrl = `/api/download/direct?v=${encodeURIComponent(result.video.youtubeId)}&format=${encodeURIComponent(meta.formatSelector)}&container=${encodeURIComponent(meta.container)}&title=${encodeURIComponent(result.video.title)}`;
 
     saveClientHistoryItem({
       jobId: `direct-${Date.now()}`,
       outputFilename,
-      targetContainer: container,
-      targetBitrateKbps:
-        action.kind === "audio"
-          ? action.format.bitrateKbps ?? null
-          : action.kind === "conversion"
-            ? action.preset.bitrateKbps
-            : null,
-      sourceFormatId: formatSelector,
-      formatId: action.kind !== "conversion" ? action.format.id : null,
-      bytesSent: action.kind !== "conversion" ? (action.format.filesizeBytes ?? 0) : 0,
+      targetContainer: meta.container,
+      targetBitrateKbps: meta.targetBitrateKbps,
+      sourceFormatId: meta.formatSelector,
+      formatId: meta.formatId,
+      bytesSent: meta.bytesSent,
       video: {
         id: result.video.id,
         youtubeId: result.video.youtubeId,
@@ -304,19 +365,10 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
       outputFilename,
       title: result.video.title,
       qualityLabel: action.label,
-      container,
+      container: meta.container,
     });
 
-    try {
-      const anchor = document.createElement("a");
-      anchor.href = directUrl;
-      anchor.download = outputFilename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      setTimeout(() => anchor.remove(), 100);
-    } catch {
-      // Fallback handled by the on-screen "Save File" button
-    }
+    triggerAnchorDownload(directUrl, outputFilename);
 
     setToast({
       message: "Direct tape stream started! Check download progress below.",

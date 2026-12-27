@@ -41,6 +41,18 @@ function resolveThumbnail(entry: RawYtDlpPlaylistEntry, youtubeId: string): stri
   return youtubeId ? `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg` : "";
 }
 
+const UNAVAILABLE_AVAILABILITY_REASONS: Record<string, string> = {
+  private: "Video is private",
+  subscriber_only: "Video is members-only",
+};
+
+function resolveUnavailableTitleReason(title: string): string | null {
+  const lower = title.trim().toLowerCase();
+  if (lower.includes("deleted video")) return "Video was deleted by uploader";
+  if (lower.includes("private video")) return "Video is private";
+  return null;
+}
+
 function isEntryUnavailable(entry: RawYtDlpPlaylistEntry | null): {
   unavailable: boolean;
   reason?: string;
@@ -48,18 +60,15 @@ function isEntryUnavailable(entry: RawYtDlpPlaylistEntry | null): {
   if (!entry) {
     return { unavailable: true, reason: "Entry is missing or removed" };
   }
-  const title = (entry.title ?? "").trim().toLowerCase();
-  if (title === "[deleted video]" || title.includes("deleted video")) {
-    return { unavailable: true, reason: "Video was deleted by uploader" };
+  const titleReason = resolveUnavailableTitleReason(entry.title ?? "");
+  if (titleReason) {
+    return { unavailable: true, reason: titleReason };
   }
-  if (title === "[private video]" || title.includes("private video")) {
-    return { unavailable: true, reason: "Video is private" };
-  }
-  if (entry.availability === "private") {
-    return { unavailable: true, reason: "Video is private" };
-  }
-  if (entry.availability === "subscriber_only") {
-    return { unavailable: true, reason: "Video is members-only" };
+  const availabilityReason = entry.availability
+    ? UNAVAILABLE_AVAILABILITY_REASONS[entry.availability]
+    : undefined;
+  if (availabilityReason) {
+    return { unavailable: true, reason: availabilityReason };
   }
   if (!entry.id) {
     return { unavailable: true, reason: "Video identifier unavailable" };

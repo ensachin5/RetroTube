@@ -54,6 +54,7 @@ export interface FormatResultsPanelProps {
   onSelectAction: (action: SelectedAction) => void;
   onStartDownload: (action: SelectedAction) => void;
   onDirectDownload?: (action: SelectedAction) => void;
+  onEnhanceDownload?: (format: NormalizedVideoFormatDto) => void;
   startingJob: boolean;
   sourceUrl?: string;
   onLoadPlaylist?: (url: string) => void;
@@ -69,6 +70,7 @@ export function FormatResultsPanel({
   onSelectAction,
   onStartDownload,
   onDirectDownload,
+  onEnhanceDownload,
   startingJob,
   sourceUrl,
   onLoadPlaylist,
@@ -211,7 +213,22 @@ export function FormatResultsPanel({
                   </span>
                 ) : null}
                 {bestVideoFormat && bestAudioFormat ? <span className="mx-2 text-[var(--text-muted)]">|</span> : null}
-                {bestAudioFormat ? (
+                {bestVideoFormat &&
+              onEnhanceDownload &&
+              bestVideoFormat.height !== null &&
+              bestVideoFormat.height < 720 ? (
+                <Button
+                  variant="surface"
+                  size="md"
+                  disabled={startingJob}
+                  onClick={() => onEnhanceDownload(bestVideoFormat)}
+                  className="font-bold uppercase tracking-wider flex-1 sm:flex-initial"
+                >
+                  ✨ Enhance to 1080p HD
+                </Button>
+              ) : null}
+
+              {bestAudioFormat ? (
                   <span>
                     🎵 <strong>{shortCodecName(bestAudioFormat.acodec)}</strong>
                     {bestAudioFormat.bitrateKbps ? ` · ${Math.round(bestAudioFormat.bitrateKbps)} kbps` : ""}
@@ -241,6 +258,21 @@ export function FormatResultsPanel({
                   className="font-bold uppercase tracking-wider flex-1 sm:flex-initial"
                 >
                   ⚡ Direct Download ({bestVideoFormat.resolution || `${bestVideoFormat.height}p`})
+                </Button>
+              ) : null}
+
+              {bestVideoFormat &&
+              onEnhanceDownload &&
+              bestVideoFormat.height !== null &&
+              bestVideoFormat.height < 720 ? (
+                <Button
+                  variant="surface"
+                  size="md"
+                  disabled={startingJob}
+                  onClick={() => onEnhanceDownload(bestVideoFormat)}
+                  className="font-bold uppercase tracking-wider flex-1 sm:flex-initial"
+                >
+                  ✨ Enhance to 1080p HD
                 </Button>
               ) : null}
 

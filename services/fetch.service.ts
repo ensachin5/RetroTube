@@ -14,7 +14,11 @@ import { ytdlpService } from "./ytdlp.service";
 const inFlightFetches = new Map<string, Promise<FetchVideoResponseDto>>();
 
 export const fetchService = {
-  async fetchMetadata(rawUrl: string, requestId: string): Promise<FetchVideoResponseDto> {
+  async fetchMetadata(
+    rawUrl: string,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<FetchVideoResponseDto> {
     const parsedUrl = validateAndParseYouTubeUrl(rawUrl);
     const env = getEnv();
     const now = Date.now();
@@ -42,7 +46,7 @@ export const fetchService = {
     }
 
     const fetchPromise = (async () => {
-      const rawInfo = await ytdlpService.inspectVideo(parsedUrl.canonicalUrl);
+      const rawInfo = await ytdlpService.inspectVideo(parsedUrl.canonicalUrl, signal);
       const normalized = normalizeYtDlpMetadata(parsedUrl.youtubeId, rawInfo);
 
       if (env.MAX_VIDEO_MINUTES > 0) {

@@ -6,46 +6,59 @@ import { AppError, ERROR_CODES } from "@/lib/errors";
 import type { RawYtDlpInfo } from "./format.normalizer";
 import { runSpawnedCommand } from "./process.util";
 
+function resolveTempCookieDir(): string {
+  const isVercel = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+  if (!isVercel && process.env.TEMP_DIR?.startsWith("/tmp")) {
+    return process.env.TEMP_DIR;
+  }
+  return "/tmp";
+}
+
+export function resolveYtDlpCacheDir(): string {
+  const isVercel = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+  const base = isVercel ? "/tmp/retrotube" : getEnv().TEMP_DIR;
+  return path.resolve(base, "ytdlp-cache");
+}
+
+let cachedCookieContent: string | null = null;
+let cachedCookiePath: string | null = null;
+
+function writeTempCookiesFile(rawContent: string): string[] {
+  const normalized = rawContent.trim() + "\n";
+  if (
+    cachedCookiePath &&
+    cachedCookieContent === normalized &&
+    fs.existsSync(cachedCookiePath)
+  ) {
+    return ["--cookies", cachedCookiePath];
+  }
+
+  const tmpCookiePath = path.join(resolveTempCookieDir(), "retrotube-cookies.txt");
+  try {
+    fs.mkdirSync(path.dirname(tmpCookiePath), { recursive: true });
+    fs.writeFileSync(tmpCookiePath, normalized, { encoding: "utf8", mode: 0o600 });
+    cachedCookieContent = normalized;
+    cachedCookiePath = tmpCookiePath;
+    return ["--cookies", tmpCookiePath];
+  } catch {
+    return [];
+  }
+}
+
 export function resolveCookiesArgs(env: AppEnv): string[] {
   if (env.YTDLP_COOKIES_FILE && fs.existsSync(env.YTDLP_COOKIES_FILE)) {
     return ["--cookies", env.YTDLP_COOKIES_FILE];
   }
   if (env.YTDLP_COOKIES_TEXT) {
-    const isVercel = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
-    const tmpDir = isVercel
-      ? "/tmp"
-      : process.env.TEMP_DIR && process.env.TEMP_DIR.startsWith("/tmp")
-        ? process.env.TEMP_DIR
-        : "/tmp";
-    const tmpCookiePath = path.join(tmpDir, "retrotube-cookies.txt");
-    try {
-      fs.mkdirSync(path.dirname(tmpCookiePath), { recursive: true });
-      let content = env.YTDLP_COOKIES_TEXT;
-      if (!content.includes("\n") && content.includes("\\n")) {
-        content = content.replace(/\\n/g, "\n");
-      }
-      fs.writeFileSync(tmpCookiePath, content.trim() + "\n", { encoding: "utf8" });
-      return ["--cookies", tmpCookiePath];
-    } catch {
-      // Ignore write error
-    }
+    const normalized =
+      !env.YTDLP_COOKIES_TEXT.includes("\n") && env.YTDLP_COOKIES_TEXT.includes("\\n")
+        ? env.YTDLP_COOKIES_TEXT.replace(/\\n/g, "\n")
+        : env.YTDLP_COOKIES_TEXT;
+    return writeTempCookiesFile(normalized);
   }
   if (env.YTDLP_COOKIES_BASE64) {
-    const isVercel = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
-    const tmpDir = isVercel
-      ? "/tmp"
-      : process.env.TEMP_DIR && process.env.TEMP_DIR.startsWith("/tmp")
-        ? process.env.TEMP_DIR
-        : "/tmp";
-    const tmpCookiePath = path.join(tmpDir, "retrotube-cookies.txt");
-    try {
-      fs.mkdirSync(path.dirname(tmpCookiePath), { recursive: true });
-      const decoded = Buffer.from(env.YTDLP_COOKIES_BASE64, "base64").toString("utf8");
-      fs.writeFileSync(tmpCookiePath, decoded.trim() + "\n", { encoding: "utf8" });
-      return ["--cookies", tmpCookiePath];
-    } catch {
-      // Ignore write error
-    }
+    const decoded = Buffer.from(env.YTDLP_COOKIES_BASE64, "base64").toString("utf8");
+    return writeTempCookiesFile(decoded);
   }
   if (env.YTDLP_COOKIES_FROM_BROWSER) {
     return ["--cookies-from-browser", env.YTDLP_COOKIES_FROM_BROWSER];
@@ -99,129 +112,129 @@ export interface RawYtDlpPlaylistInfo {
 const YTDLP_PROGRESS_REGEX =
   /\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?\s*\S+)?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?/i;
 
+function parseEtaSeconds(rawEta?: string): number | null {
+  if (!rawEta || rawEta === "Unknown") return null;
+  const parts = rawEta.split(":").map(Number);
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  if (!parts.every(Number.isFinite)) return null;
+  return parts.reduce((total, value) => total * 60 + value, 0);
+}
+
 export function parseYtDlpProgressLine(line: string): DownloadProgressSample | null {
   const match = YTDLP_PROGRESS_REGEX.exec(line);
-  if (!match || !match[1]) return null;
+  if (!match?.[1]) return null;
 
   const pct = Number(match[1]);
   if (!Number.isFinite(pct)) return null;
 
   const speed = match[2] && match[2] !== "Unknown" ? match[2] : null;
-  let etaSec: number | null = null;
-  const rawEta = match[3];
-  if (rawEta && rawEta !== "Unknown") {
-    const parts = rawEta.split(":").map((part) => Number(part));
-    if (parts.every((p) => Number.isFinite(p))) {
-      if (parts.length === 2) {
-        etaSec = (parts[0] ?? 0) * 60 + (parts[1] ?? 0);
-      } else if (parts.length === 3) {
-        etaSec = (parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0);
-      }
-    }
-  }
-
   return {
     pct: Math.max(0, Math.min(100, pct)),
     speed,
-    etaSec,
+    etaSec: parseEtaSeconds(match[3]),
   };
 }
 
+interface StderrErrorRule {
+  patterns: readonly string[];
+  code: (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
+  status: number;
+  message: string;
+  includeStderrDetails?: boolean;
+}
+
+const YTDLP_STDERR_RULES: readonly StderrErrorRule[] = [
+  {
+    patterns: ["private video", "this video is private"],
+    code: ERROR_CODES.PRIVATE_VIDEO,
+    status: 403,
+    message: "This video is private and cannot be accessed.",
+  },
+  {
+    patterns: ["confirm your age", "age-restricted", "inappropriate for some users"],
+    code: ERROR_CODES.AGE_RESTRICTED,
+    status: 403,
+    message: "This video is age-restricted and cannot be fetched without sign-in.",
+  },
+  {
+    patterns: [
+      "not made this video available in your country",
+      "blocked it in your country",
+      "geo-restricted",
+      "geo restricted",
+    ],
+    code: ERROR_CODES.GEO_BLOCKED,
+    status: 451,
+    message: "This video is geo-blocked and unavailable in the server's region.",
+  },
+  {
+    patterns: [
+      "this live event will begin",
+      "live stream",
+      "premieres in",
+      "is live",
+    ],
+    code: ERROR_CODES.LIVE_STREAM,
+    status: 422,
+    message: "Live streams and upcoming premieres cannot be downloaded.",
+  },
+  {
+    patterns: [
+      "http error 429",
+      "too many requests",
+      "confirm you’re not a bot",
+      "confirm you're not a bot",
+    ],
+    code: ERROR_CODES.RATE_LIMITED,
+    status: 429,
+    message:
+      "YouTube temporarily rate-limited requests from this server. Please try again shortly.",
+    includeStderrDetails: true,
+  },
+  {
+    patterns: ["unsupported url", "is not a valid url"],
+    code: ERROR_CODES.INVALID_URL,
+    status: 400,
+    message: "Please enter a valid YouTube video URL.",
+  },
+  {
+    patterns: [
+      "video unavailable",
+      "has been removed",
+      "account associated with this video has been terminated",
+    ],
+    code: ERROR_CODES.VIDEO_UNAVAILABLE,
+    status: 404,
+    message: "This video is unavailable or has been removed.",
+  },
+  {
+    patterns: [
+      "this playlist type is unviewable",
+      "unable to recognize playlist",
+      "playlist does not exist",
+      "the playlist does not exist",
+    ],
+    code: ERROR_CODES.PLAYLIST_EMPTY,
+    status: 404,
+    message:
+      "This playlist does not exist, is private, or cannot be viewed as a batch playlist.",
+  },
+];
+
 export function mapYtDlpStderrToError(stderr: string): AppError {
   const lower = stderr.toLowerCase();
+  const matched = YTDLP_STDERR_RULES.find((rule) =>
+    rule.patterns.some((pattern) => lower.includes(pattern)),
+  );
 
-  if (lower.includes("private video") || lower.includes("this video is private")) {
+  if (matched) {
     return new AppError({
-      code: ERROR_CODES.PRIVATE_VIDEO,
-      status: 403,
-      message: "This video is private and cannot be accessed.",
-    });
-  }
-
-  if (
-    lower.includes("confirm your age") ||
-    lower.includes("age-restricted") ||
-    lower.includes("inappropriate for some users")
-  ) {
-    return new AppError({
-      code: ERROR_CODES.AGE_RESTRICTED,
-      status: 403,
-      message: "This video is age-restricted and cannot be fetched without sign-in.",
-    });
-  }
-
-  if (
-    lower.includes("not made this video available in your country") ||
-    lower.includes("blocked it in your country") ||
-    lower.includes("geo-restricted") ||
-    lower.includes("geo restricted")
-  ) {
-    return new AppError({
-      code: ERROR_CODES.GEO_BLOCKED,
-      status: 451,
-      message: "This video is geo-blocked and unavailable in the server's region.",
-    });
-  }
-
-  if (
-    lower.includes("this live event will begin") ||
-    lower.includes("live stream") ||
-    lower.includes("premieres in") ||
-    lower.includes("is live")
-  ) {
-    return new AppError({
-      code: ERROR_CODES.LIVE_STREAM,
-      status: 422,
-      message: "Live streams and upcoming premieres cannot be downloaded.",
-    });
-  }
-
-  if (
-    lower.includes("http error 429") ||
-    lower.includes("too many requests") ||
-    lower.includes("confirm you’re not a bot") ||
-    lower.includes("confirm you're not a bot")
-  ) {
-    return new AppError({
-      code: ERROR_CODES.RATE_LIMITED,
-      status: 429,
-      message:
-        "YouTube temporarily rate-limited requests from this server. Please try again shortly.",
-      details: stderr ? { stderr: stderr.slice(-500) } : undefined,
-    });
-  }
-
-  if (lower.includes("unsupported url") || lower.includes("is not a valid url")) {
-    return new AppError({
-      code: ERROR_CODES.INVALID_URL,
-      status: 400,
-      message: "Please enter a valid YouTube video URL.",
-    });
-  }
-
-  if (
-    lower.includes("video unavailable") ||
-    lower.includes("has been removed") ||
-    lower.includes("account associated with this video has been terminated")
-  ) {
-    return new AppError({
-      code: ERROR_CODES.VIDEO_UNAVAILABLE,
-      status: 404,
-      message: "This video is unavailable or has been removed.",
-    });
-  }
-
-  if (
-    lower.includes("this playlist type is unviewable") ||
-    lower.includes("unable to recognize playlist") ||
-    lower.includes("playlist does not exist") ||
-    lower.includes("the playlist does not exist")
-  ) {
-    return new AppError({
-      code: ERROR_CODES.PLAYLIST_EMPTY,
-      status: 404,
-      message:
-        "This playlist does not exist, is private, or cannot be viewed as a batch playlist.",
+      code: matched.code,
+      status: matched.status,
+      message: matched.message,
+      ...(matched.includeStderrDetails && stderr
+        ? { details: { stderr: stderr.slice(-500) } }
+        : {}),
     });
   }
 
@@ -238,25 +251,33 @@ export const ytdlpService = {
     const env = getEnv();
     const ytDlpPath = await ensureYtDlpBinary();
 
-    const buildArgs = (clientOverride?: string) => {
+    const buildArgs = (options?: {
+      clientOverride?: string;
+      omitCookies?: boolean;
+      fastInnertube?: boolean;
+    }) => {
       const args = [
         "-J",
+        "--ignore-config",
         "--no-playlist",
         "--no-warnings",
         "--no-check-formats",
         "--skip-download",
-        "--remote-components",
-        "ejs:github",
-        "--js-runtimes",
-        "node",
+        "--cache-dir",
+        resolveYtDlpCacheDir(),
         "--no-write-comments",
         "--no-write-thumbnail",
         "--no-write-subs",
         "--no-write-auto-subs",
       ];
-      args.push(...resolveExtractorArgs(env, clientOverride));
-      args.push("--socket-timeout", "10");
-      args.push(...resolveCookiesArgs(env));
+      if (!options?.fastInnertube) {
+        args.push("--remote-components", "ejs:github", "--js-runtimes", "node");
+      }
+      args.push(...resolveExtractorArgs(env, options?.clientOverride));
+      args.push("--socket-timeout", "6");
+      if (!options?.omitCookies) {
+        args.push(...resolveCookiesArgs(env));
+      }
       if (env.YTDLP_PROXY) {
         args.push("--proxy", env.YTDLP_PROXY);
       }
@@ -264,11 +285,18 @@ export const ytdlpService = {
       return args;
     };
 
+    const canUseFastInnertube =
+      !env.YTDLP_EXTRACTOR_ARGS && !env.YTDLP_PLAYER_CLIENT;
+
+    const primaryArgs = canUseFastInnertube
+      ? buildArgs({ clientOverride: "android_vr,tv_samsung", fastInnertube: true })
+      : buildArgs();
+
     let result;
     try {
       result = await runSpawnedCommand({
         command: ytDlpPath,
-        args: buildArgs(),
+        args: primaryArgs,
         timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
         signal,
       });
@@ -297,29 +325,109 @@ export const ytdlpService = {
       });
     }
 
-    if (result.code !== 0 && !signal?.aborted) {
-      const mapped = mapYtDlpStderrToError(result.stderr || result.stdout);
-      if (mapped.code === ERROR_CODES.RATE_LIMITED) {
-        // If YouTube challenged the datacenter IP (429 or bot check), try fallback clients
-        const fallbackClients = ["tv_samsung,visionos", "tv_embedded,web", "ios,web"];
-        for (const fallback of fallbackClients) {
-          if (signal?.aborted) break;
-          await new Promise((res) => setTimeout(res, 800));
-          const fallbackResult = await runSpawnedCommand({
+    const parseSuccessfulJson = (res: {
+      code: number | null;
+      stdout: string;
+      stderr: string;
+    }): RawYtDlpInfo | null => {
+      if (res.code !== 0) return null;
+      const trimmed = (res.stdout || "").trim();
+      if (!trimmed || trimmed === "null") return null;
+      if ((res.stderr || "").includes("Requested format is not available")) return null;
+      try {
+        const p = JSON.parse(trimmed) as RawYtDlpInfo;
+        if (p && typeof p === "object" && p.id && Array.isArray(p.formats) && p.formats.length > 0) {
+          return p;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
+    const getMaxVideoHeight = (info: RawYtDlpInfo | null): number => {
+      if (!info?.formats) return 0;
+      let maxH = 0;
+      for (const f of info.formats) {
+        if (typeof f.height === "number" && f.height > maxH) {
+          maxH = f.height;
+        }
+      }
+      return maxH;
+    };
+
+    const isSuccessful = (res: { code: number | null; stdout: string; stderr: string }) =>
+      parseSuccessfulJson(res) !== null;
+
+    // If fast Innertube only returned low quality (< 720p), check full web extraction for HD/4K formats
+    const fastParsed = canUseFastInnertube ? parseSuccessfulJson(result) : null;
+    if (fastParsed && getMaxVideoHeight(fastParsed) < 720 && !signal?.aborted) {
+      const fullResult = await runSpawnedCommand({
+        command: ytDlpPath,
+        args: buildArgs(),
+        timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
+        signal,
+      });
+      const fullParsed = parseSuccessfulJson(fullResult);
+      if (
+        fullParsed &&
+        getMaxVideoHeight(fullParsed) > getMaxVideoHeight(fastParsed)
+      ) {
+        result = fullResult;
+      }
+    }
+
+    const RETRYABLE_ERROR_CODES = new Set<string>([
+      ERROR_CODES.RATE_LIMITED,
+      ERROR_CODES.YTDLP_FAILED,
+    ]);
+
+    if (!isSuccessful(result) && !signal?.aborted) {
+      const mappedError = mapYtDlpStderrToError(result.stderr || result.stdout);
+      const isFormatError = (result.stderr || "").includes("Requested format is not available");
+      const hasCookies = resolveCookiesArgs(env).length > 0;
+
+      if (RETRYABLE_ERROR_CODES.has(mappedError.code) || isFormatError) {
+        // Fallback to full web/JS-challenge extraction
+        if (canUseFastInnertube) {
+          const fullResult = await runSpawnedCommand({
             command: ytDlpPath,
-            args: buildArgs(fallback),
+            args: buildArgs(),
             timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
             signal,
           });
-          if (fallbackResult.code === 0) {
+          if (isSuccessful(fullResult)) {
+            result = fullResult;
+          }
+        }
+
+        if (!isSuccessful(result) && hasCookies && !signal?.aborted) {
+          const noCookiesResult = await runSpawnedCommand({
+            command: ytDlpPath,
+            args: buildArgs({ omitCookies: true }),
+            timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
+            signal,
+          });
+          if (isSuccessful(noCookiesResult)) {
+            result = noCookiesResult;
+          }
+        }
+
+        if (!isSuccessful(result) && !signal?.aborted) {
+          const fallbackResult = await runSpawnedCommand({
+            command: ytDlpPath,
+            args: buildArgs({ clientOverride: "tv_samsung,visionos", omitCookies: true }),
+            timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
+            signal,
+          });
+          if (isSuccessful(fallbackResult)) {
             result = fallbackResult;
-            break;
           }
         }
       }
     }
 
-    if (result.code !== 0) {
+    if (result.code !== 0 || !result.stdout || result.stdout.trim() === "null") {
       throw mapYtDlpStderrToError(result.stderr || result.stdout);
     }
 
@@ -360,6 +468,8 @@ export const ytdlpService = {
         "--no-warnings",
         "--no-check-formats",
         "--skip-download",
+        "--cache-dir",
+        resolveYtDlpCacheDir(),
         "--remote-components",
         "ejs:github",
         "--js-runtimes",
@@ -371,7 +481,7 @@ export const ytdlpService = {
         "--no-write-auto-subs",
       ];
       args.push(...resolveExtractorArgs(env, clientOverride));
-      args.push("--socket-timeout", "10");
+      args.push("--socket-timeout", "6");
       args.push(...resolveCookiesArgs(env));
       if (env.YTDLP_PROXY) {
         args.push("--proxy", env.YTDLP_PROXY);
@@ -416,20 +526,14 @@ export const ytdlpService = {
     if (result.code !== 0 && !signal?.aborted) {
       const mapped = mapYtDlpStderrToError(result.stderr || result.stdout);
       if (mapped.code === ERROR_CODES.RATE_LIMITED) {
-        const fallbackClients = ["tv_samsung,visionos", "tv_embedded,web", "ios,web"];
-        for (const fallback of fallbackClients) {
-          if (signal?.aborted) break;
-          await new Promise((res) => setTimeout(res, 800));
-          const fallbackResult = await runSpawnedCommand({
-            command: ytDlpPath,
-            args: buildArgs(fallback),
-            timeoutMs: Math.max(30000, env.YTDLP_FETCH_TIMEOUT_MS * 2),
-            signal,
-          });
-          if (fallbackResult.code === 0) {
-            result = fallbackResult;
-            break;
-          }
+        const fallbackResult = await runSpawnedCommand({
+          command: ytDlpPath,
+          args: buildArgs("tv_samsung,visionos"),
+          timeoutMs: Math.max(30000, env.YTDLP_FETCH_TIMEOUT_MS * 2),
+          signal,
+        });
+        if (fallbackResult.code === 0) {
+          result = fallbackResult;
         }
       }
     }
@@ -485,6 +589,9 @@ export const ytdlpService = {
       "--newline",
       "--progress",
       "--continue",
+      "--no-check-formats",
+      "--cache-dir",
+      resolveYtDlpCacheDir(),
       "--remote-components",
       "ejs:github",
       "--js-runtimes",

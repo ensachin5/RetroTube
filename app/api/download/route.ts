@@ -16,6 +16,7 @@ const downloadRequestSchema = z
       .union([z.literal(128), z.literal(192), z.literal(320)])
       .nullable()
       .optional(),
+    enhance: z.boolean().optional(),
   })
   .refine(
     (val) =>

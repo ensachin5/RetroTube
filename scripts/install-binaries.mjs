@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import https from "node:https";
 import zlib from "node:zlib";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 
 const BIN_DIR = path.resolve(process.cwd(), "bin");
 const archSuffix = process.arch === "arm64" ? "_aarch64" : "";
@@ -64,77 +64,89 @@ function downloadAndDecompressGz(url, destPath) {
   });
 }
 
+async function provisionBinary({
+  name,
+  destPath,
+  needsDownload,
+  downloadUrl,
+  downloadFn,
+  isRemoteRuntime,
+  optional = false,
+}) {
+  if (!needsDownload) {
+    console.log(`✅ [RetroTube] ${name} binary already present in ./bin`);
+    return;
+  }
+
+  if (!isRemoteRuntime) {
+    try {
+      const localPath = execFileSync("which", [name], { encoding: "utf8" }).trim();
+      console.log(`ℹ️ [RetroTube] Using local system ${name} at: ${localPath}`);
+    } catch {
+      console.warn(
+        `⚠️ [RetroTube] ${name} not found in system PATH. Please ensure it is installed locally.`,
+      );
+    }
+    return;
+  }
+
+  console.log(`[RetroTube] Downloading ${name} from ${downloadUrl}...`);
+  try {
+    await downloadFn(downloadUrl, destPath);
+    fs.chmodSync(destPath, 0o755);
+    console.log(`✅ [RetroTube] ${name} binary downloaded and marked executable.`);
+  } catch (err) {
+    if (!optional) throw err;
+    console.warn(`⚠️ [RetroTube] Could not download ${name}:`, err.message);
+  }
+}
+
+function verifyYtDlpVersion(ytdlpDest) {
+  if (!fs.existsSync(ytdlpDest)) return;
+  try {
+    const ver = execFileSync(ytdlpDest, ["--version"], { encoding: "utf8" }).trim();
+    console.log(`🎉 [RetroTube] Verified ./bin/yt-dlp version: ${ver}`);
+  } catch {
+    // May fail if cross-compiling on different arch during local test
+  }
+}
+
 async function main() {
   console.log("⚡ [RetroTube] Checking serverless binary requirements...");
-
-  if (!fs.existsSync(BIN_DIR)) {
-    fs.mkdirSync(BIN_DIR, { recursive: true });
-  }
+  fs.mkdirSync(BIN_DIR, { recursive: true });
 
   const isLinux = process.platform === "linux";
   const isVercel = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+  const isRemoteRuntime = isLinux || isVercel;
 
   console.log(`[RetroTube] Platform: ${process.platform} (${process.arch}), Vercel: ${isVercel}`);
 
-  // Provision yt-dlp
   const ytdlpDest = path.join(BIN_DIR, "yt-dlp");
   const ytdlpStat = fs.existsSync(ytdlpDest) ? fs.statSync(ytdlpDest) : null;
   // PyInstaller yt-dlp_linux standalone binary is ~41MB; the zipapp without python is only ~3MB
   const needsYtDlpDownload = !ytdlpStat || (isLinux && ytdlpStat.size < 20 * 1024 * 1024);
 
-  if (needsYtDlpDownload) {
-    if (isLinux || isVercel) {
-      console.log(`[RetroTube] Downloading standalone yt-dlp binary from ${YTDLP_LINUX_URL}...`);
-      await downloadFile(YTDLP_LINUX_URL, ytdlpDest);
-      fs.chmodSync(ytdlpDest, 0o755);
-      console.log("✅ [RetroTube] yt-dlp binary downloaded and marked executable.");
-    } else {
-      // Local development on macOS or Windows: verify local install or symlink
-      try {
-        const localPath = execSync("which yt-dlp", { encoding: "utf8" }).trim();
-        console.log(`ℹ️ [RetroTube] Using local system yt-dlp at: ${localPath}`);
-      } catch {
-        console.warn("⚠️ [RetroTube] yt-dlp not found in system PATH. Please ensure it is installed locally.");
-      }
-    }
-  } else {
-    console.log("✅ [RetroTube] yt-dlp binary already present in ./bin");
-  }
+  await provisionBinary({
+    name: "yt-dlp",
+    destPath: ytdlpDest,
+    needsDownload: needsYtDlpDownload,
+    downloadUrl: YTDLP_LINUX_URL,
+    downloadFn: downloadFile,
+    isRemoteRuntime,
+  });
 
-  // Provision ffmpeg
   const ffmpegDest = path.join(BIN_DIR, "ffmpeg");
-  if (!fs.existsSync(ffmpegDest)) {
-    if (isLinux || isVercel) {
-      console.log(`[RetroTube] Downloading static Linux ffmpeg from ${FFMPEG_LINUX_GZ_URL}...`);
-      try {
-        await downloadAndDecompressGz(FFMPEG_LINUX_GZ_URL, ffmpegDest);
-        fs.chmodSync(ffmpegDest, 0o755);
-        console.log("✅ [RetroTube] ffmpeg binary downloaded and marked executable.");
-      } catch (err) {
-        console.warn("⚠️ [RetroTube] Could not download static ffmpeg:", err.message);
-      }
-    } else {
-      try {
-        const localFfmpeg = execSync("which ffmpeg", { encoding: "utf8" }).trim();
-        console.log(`ℹ️ [RetroTube] Using local system ffmpeg at: ${localFfmpeg}`);
-      } catch {
-        console.warn("⚠️ [RetroTube] ffmpeg not found in system PATH.");
-      }
-    }
-  } else {
-    console.log("✅ [RetroTube] ffmpeg binary already present in ./bin");
-  }
+  await provisionBinary({
+    name: "ffmpeg",
+    destPath: ffmpegDest,
+    needsDownload: !fs.existsSync(ffmpegDest),
+    downloadUrl: FFMPEG_LINUX_GZ_URL,
+    downloadFn: downloadAndDecompressGz,
+    isRemoteRuntime,
+    optional: true,
+  });
 
-  // Verification step
-  if (fs.existsSync(ytdlpDest)) {
-    try {
-      const ver = execSync(`"${ytdlpDest}" --version`, { encoding: "utf8" }).trim();
-      console.log(`🎉 [RetroTube] Verified ./bin/yt-dlp version: ${ver}`);
-    } catch {
-      // May fail if cross-compiling on different arch during local test
-    }
-  }
-
+  verifyYtDlpVersion(ytdlpDest);
   console.log("🚀 [RetroTube] Binary setup complete.");
 }
 

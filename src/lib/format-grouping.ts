@@ -56,20 +56,49 @@ export function formatUploadDate(isoDate: string | null | undefined): string {
   }).format(date);
 }
 
+const CODEC_NAME_RULES: ReadonlyArray<{
+  match: string;
+  mode: "prefix" | "includes";
+  label: string;
+}> = [
+  { match: "av01", mode: "prefix", label: "AV1" },
+  { match: "vp9", mode: "prefix", label: "VP9" },
+  { match: "vp09", mode: "prefix", label: "VP9" },
+  { match: "vp8", mode: "prefix", label: "VP8" },
+  { match: "avc1", mode: "prefix", label: "H.264" },
+  { match: "h264", mode: "includes", label: "H.264" },
+  { match: "hev1", mode: "prefix", label: "HEVC" },
+  { match: "hvc1", mode: "prefix", label: "HEVC" },
+  { match: "mp4a", mode: "prefix", label: "AAC" },
+  { match: "opus", mode: "includes", label: "Opus" },
+  { match: "vorbis", mode: "includes", label: "Vorbis" },
+];
+
 export function shortCodecName(codec: string | null | undefined): string {
   if (!codec) return "—";
   const lower = codec.toLowerCase();
-  if (lower.startsWith("av01")) return "AV1";
-  if (lower.startsWith("vp9") || lower.startsWith("vp09")) return "VP9";
-  if (lower.startsWith("vp8")) return "VP8";
-  if (lower.startsWith("avc1") || lower.includes("h264")) return "H.264";
-  if (lower.startsWith("hev1") || lower.startsWith("hvc1")) return "HEVC";
-  if (lower.startsWith("mp4a")) return "AAC";
-  if (lower.includes("opus")) return "Opus";
-  if (lower.includes("vorbis")) return "Vorbis";
+  const matched = CODEC_NAME_RULES.find((rule) =>
+    rule.mode === "prefix" ? lower.startsWith(rule.match) : lower.includes(rule.match),
+  );
+  if (matched) return matched.label;
   const dot = codec.indexOf(".");
   return (dot === -1 ? codec : codec.slice(0, dot)).toUpperCase();
 }
+
+const RESOLUTION_TIERS: ReadonlyArray<{
+  minHeight: number;
+  key: string;
+  label: string;
+}> = [
+  { minHeight: 4320, key: "4320p", label: "4320p · 8K Ultra HD" },
+  { minHeight: 2160, key: "2160p", label: "2160p · 4K UHD" },
+  { minHeight: 1440, key: "1440p", label: "1440p · QHD" },
+  { minHeight: 1080, key: "1080p", label: "1080p · Full HD" },
+  { minHeight: 720, key: "720p", label: "720p · HD" },
+  { minHeight: 480, key: "480p", label: "480p · SD" },
+  { minHeight: 360, key: "360p", label: "360p" },
+  { minHeight: 240, key: "240p", label: "240p" },
+];
 
 function resolutionGroupMeta(format: NormalizedVideoFormatDto): {
   key: string;
@@ -77,18 +106,13 @@ function resolutionGroupMeta(format: NormalizedVideoFormatDto): {
   heightScore: number;
 } {
   const height = format.height ?? 0;
-  if (height >= 4320)
-    return { key: "4320p", label: "4320p · 8K Ultra HD", heightScore: 4320 };
-  if (height >= 2160) return { key: "2160p", label: "2160p · 4K UHD", heightScore: 2160 };
-  if (height >= 1440) return { key: "1440p", label: "1440p · QHD", heightScore: 1440 };
-  if (height >= 1080)
-    return { key: "1080p", label: "1080p · Full HD", heightScore: 1080 };
-  if (height >= 720) return { key: "720p", label: "720p · HD", heightScore: 720 };
-  if (height >= 480) return { key: "480p", label: "480p · SD", heightScore: 480 };
-  if (height >= 360) return { key: "360p", label: "360p", heightScore: 360 };
-  if (height >= 240) return { key: "240p", label: "240p", heightScore: 240 };
-  if (height > 0) return { key: `${height}p`, label: `${height}p`, heightScore: height };
-
+  const tier = RESOLUTION_TIERS.find((entry) => height >= entry.minHeight);
+  if (tier) {
+    return { key: tier.key, label: tier.label, heightScore: tier.minHeight };
+  }
+  if (height > 0) {
+    return { key: `${height}p`, label: `${height}p`, heightScore: height };
+  }
   const fallback = format.resolution ?? "Other";
   return { key: fallback, label: fallback, heightScore: 0 };
 }

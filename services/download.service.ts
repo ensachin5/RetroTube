@@ -13,7 +13,11 @@ import { videosRepo } from "@/repositories/videos.repo";
 import { diskService } from "./disk.service";
 import { jobService } from "./job.service";
 import { killProcessTree } from "./process.util";
-import { resolveCookiesArgs, resolveExtractorArgs } from "./ytdlp.service";
+import {
+  resolveCookiesArgs,
+  resolveExtractorArgs,
+  resolveYtDlpCacheDir,
+} from "./ytdlp.service";
 
 export const ALLOWED_TARGET_CONTAINERS = [
   "mp4",
@@ -37,6 +41,7 @@ export interface EnqueueDownloadInput {
   sourceFormatId?: string | null;
   targetContainer?: TargetContainer | null;
   audioBitrateKbps?: number | null;
+  enhance?: boolean;
 }
 
 export interface EnqueueDownloadResult {
@@ -54,6 +59,54 @@ export interface StreamPreparedResult {
   body: ReadableStream<Uint8Array> | null;
 }
 
+const MP3_BITRATES = new Set([128, 192, 320]);
+const DEFAULT_AUDIO_BITRATE_BY_TARGET: Partial<Record<TargetContainer, number>> = {
+  m4a: 192,
+  opus: 160,
+};
+
+function resolveAudioTargetBitrate(
+  target: TargetContainer,
+  requestedBitrate?: number | null,
+): number | null {
+  if (target === "mp3") {
+    return requestedBitrate && MP3_BITRATES.has(requestedBitrate)
+      ? requestedBitrate
+      : 192;
+  }
+  return DEFAULT_AUDIO_BITRATE_BY_TARGET[target] ?? null;
+}
+
+function resolveAudioConversionPlan(
+  target: TargetContainer,
+  requestedBitrate?: number | null,
+) {
+  const bitrate = resolveAudioTargetBitrate(target, requestedBitrate);
+  const qualityTag = bitrate
+    ? `${target.toUpperCase()} ${bitrate}kbps`
+    : target.toUpperCase();
+
+  return {
+    targetContainer: target,
+    targetBitrateKbps: bitrate,
+    needsMerge: true,
+    qualityTag,
+  };
+}
+
+function resolveVideoTargetContainer(
+  formatContainer: string,
+  requestedContainer?: TargetContainer | null,
+): string {
+  if (requestedContainer && VIDEO_TARGETS.has(requestedContainer)) {
+    return requestedContainer;
+  }
+  if (formatContainer === "webm" || formatContainer === "mkv") {
+    return formatContainer;
+  }
+  return "mp4";
+}
+
 function resolveTargetAndQuality(params: {
   format: FormatRow;
   requestedContainer?: TargetContainer | null;
@@ -67,48 +120,23 @@ function resolveTargetAndQuality(params: {
   const { format, requestedContainer, requestedBitrate } = params;
 
   if (requestedContainer && AUDIO_TARGETS.has(requestedContainer)) {
-    const bitrate =
-      requestedContainer === "mp3"
-        ? requestedBitrate && [128, 192, 320].includes(requestedBitrate)
-          ? requestedBitrate
-          : 192
-        : requestedContainer === "m4a"
-          ? 192
-          : requestedContainer === "opus"
-            ? 160
-            : null;
-
-    const qualityTag = bitrate
-      ? `${requestedContainer.toUpperCase()} ${bitrate}kbps`
-      : requestedContainer.toUpperCase();
-
-    return {
-      targetContainer: requestedContainer,
-      targetBitrateKbps: bitrate,
-      needsMerge: true,
-      qualityTag,
-    };
+    return resolveAudioConversionPlan(requestedContainer, requestedBitrate);
   }
 
   if (format.kind === "audio") {
+    const roundedBitrate = format.bitrateKbps ? Math.round(format.bitrateKbps) : null;
     return {
       targetContainer: format.container,
-      targetBitrateKbps: format.bitrateKbps ? Math.round(format.bitrateKbps) : null,
+      targetBitrateKbps: roundedBitrate,
       needsMerge: false,
-      qualityTag: format.bitrateKbps ? `${Math.round(format.bitrateKbps)}kbps` : "audio",
+      qualityTag: roundedBitrate ? `${roundedBitrate}kbps` : "audio",
     };
   }
 
-  // Video format
-  const targetContainer =
-    requestedContainer && VIDEO_TARGETS.has(requestedContainer)
-      ? requestedContainer
-      : format.container === "webm"
-        ? "webm"
-        : format.container === "mkv"
-          ? "mkv"
-          : "mp4";
-
+  const targetContainer = resolveVideoTargetContainer(
+    format.container,
+    requestedContainer,
+  );
   const needsMerge = format.acodec === null || targetContainer !== format.container;
   const qualityTag = format.resolution ?? (format.height ? `${format.height}p` : null);
 
@@ -213,10 +241,12 @@ export const downloadService = {
     await diskService.assertSufficientDisk(estimatedBytes);
 
     const jobId = globalThis.crypto.randomUUID();
+    const shouldEnhance = Boolean(input.enhance) && !AUDIO_TARGETS.has(plan.targetContainer as TargetContainer);
+    const qualityTag = shouldEnhance ? "1080p Enhanced" : plan.qualityTag;
     const outputFilename = buildSafeOutputFilename({
       title: video.title,
-      qualityTag: plan.qualityTag,
-      extension: plan.targetContainer,
+      qualityTag,
+      extension: shouldEnhance ? "mp4" : plan.targetContainer,
     });
 
     jobsRepo.create({
@@ -224,14 +254,18 @@ export const downloadService = {
       videoId: video.id,
       formatId: effectiveFormat.id,
       sourceFormatId: effectiveFormat.formatId,
-      targetContainer: plan.targetContainer,
+      targetContainer: shouldEnhance ? "mp4" : plan.targetContainer,
       targetBitrateKbps: plan.targetBitrateKbps,
-      needsMerge: plan.needsMerge,
+      needsMerge: shouldEnhance ? true : plan.needsMerge,
       status: "queued",
       progressPct: 0,
       outputFilename,
       createdAt: Date.now(),
     });
+
+    if (shouldEnhance) {
+      jobService.markJobEnhanced(jobId);
+    }
 
     jobService.enqueue(jobId);
 
@@ -340,7 +374,11 @@ export const downloadService = {
 
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
-        nodeStream = fs.createReadStream(filepath, { start, end });
+        nodeStream = fs.createReadStream(filepath, {
+          start,
+          end,
+          highWaterMark: 512 * 1024,
+        });
 
         nodeStream.on("data", (chunk: string | Buffer) => {
           const bytes =
@@ -408,26 +446,34 @@ export const downloadService = {
     const env = getEnv();
     const ytDlpPath = await ensureYtDlpBinary();
 
-    const concurrentFragments = Math.max(4, env.YTDLP_CONCURRENT_FRAGMENTS || 4);
+    const concurrentFragments = Math.max(8, env.YTDLP_CONCURRENT_FRAGMENTS || 16);
     const args = [
       "-o",
       "-",
       "--no-playlist",
       "--no-warnings",
       "--no-check-formats",
+      "--cache-dir",
+      resolveYtDlpCacheDir(),
       "--concurrent-fragments",
       String(concurrentFragments),
-      "--http-chunk-size",
-      "10M",
       "--remote-components",
       "ejs:github",
       "--js-runtimes",
       "node",
       "--buffer-size",
       "4096K",
+      "--retries",
+      "3",
+      "--fragment-retries",
+      "3",
+      "--no-mtime",
       "--socket-timeout",
-      "15",
+      "10",
     ];
+    if (env.YTDLP_HTTP_CHUNK_SIZE && env.YTDLP_HTTP_CHUNK_SIZE !== "none") {
+      args.push("--http-chunk-size", env.YTDLP_HTTP_CHUNK_SIZE);
+    }
     args.push(...resolveExtractorArgs(env));
     args.push(...resolveCookiesArgs(env));
 
@@ -480,35 +526,45 @@ export const downloadService = {
 
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
+        const closeWithError = (err: Error) => {
+          if (isClosed) return;
+          isClosed = true;
+          params.signal?.removeEventListener("abort", onAbort);
+          try {
+            controller.error(err);
+          } catch {
+            // Controller already closed
+          }
+        };
+
         child.stdout.on("data", (chunk: Buffer | Uint8Array) => {
           if (isClosed) return;
           controller.enqueue(new Uint8Array(chunk));
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            child.stdout.pause();
+          }
         });
 
-        child.stdout.on("end", () => {
-          if (isClosed) return;
-          isClosed = true;
-          params.signal?.removeEventListener("abort", onAbort);
-          controller.close();
-        });
-
-        child.stdout.on("error", (err) => {
-          if (isClosed) return;
-          isClosed = true;
-          params.signal?.removeEventListener("abort", onAbort);
-          controller.error(err);
-        });
+        child.stdout.on("error", closeWithError);
+        child.on("error", closeWithError);
 
         child.on("close", (code) => {
           if (isClosed) return;
           isClosed = true;
           params.signal?.removeEventListener("abort", onAbort);
           if (code !== 0 && code !== null) {
-            controller.error(new Error(`yt-dlp stream error (code ${code}): ${stderrBuffer.trim()}`));
+            controller.error(
+              new Error(`yt-dlp stream error (code ${code}): ${stderrBuffer.trim()}`),
+            );
           } else {
             controller.close();
           }
         });
+      },
+      pull() {
+        if (child.stdout.isPaused()) {
+          child.stdout.resume();
+        }
       },
       cancel() {
         if (!isClosed) {

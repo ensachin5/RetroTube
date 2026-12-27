@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import https from "node:https";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 
 export interface BinaryResolution {
   path: string;
@@ -52,15 +52,23 @@ export function resolveBinaryPath(binaryName: "yt-dlp" | "ffmpeg"): string {
   return binaryName;
 }
 
+let cachedYtDlpPath: string | null = null;
+
 export async function ensureYtDlpBinary(): Promise<string> {
+  if (cachedYtDlpPath && (cachedYtDlpPath === "yt-dlp" || isExecutable(cachedYtDlpPath))) {
+    return cachedYtDlpPath;
+  }
+
   const current = resolveBinaryPath("yt-dlp");
   if (current !== "yt-dlp" && isExecutable(current)) {
+    cachedYtDlpPath = current;
     return current;
   }
 
   // Check if system has yt-dlp installed
   try {
-    execSync("yt-dlp --version", { stdio: "ignore" });
+    execFileSync("yt-dlp", ["--version"], { stdio: "ignore" });
+    cachedYtDlpPath = "yt-dlp";
     return "yt-dlp";
   } catch {
     // Not found in system PATH

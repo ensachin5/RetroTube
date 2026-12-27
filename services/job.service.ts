@@ -107,14 +107,50 @@ function selectBestAudioFormat(
   return sorted[0] ?? null;
 }
 
+const STAGE_BY_JOB_STATUS: Record<JobStatus, JobStage> = {
+  queued: "queued",
+  running: "downloading",
+  paused: "queued",
+  done: "done",
+  failed: "failed",
+  cancelled: "cancelled",
+};
+
+function buildDoneJobExtras(job: DownloadJobRow): Partial<JobProgressEvent> {
+  if (job.status !== "done") return {};
+  return {
+    streamUrl: `/api/download/${job.id}/stream`,
+    outputFilename: job.outputFilename,
+    bytesTotal: job.bytesTotal,
+  };
+}
+
+function isJobActiveTempEntry(
+  entry: string,
+  fullPath: string,
+  activePaths: Set<string>,
+  activeJobIds: Set<string>,
+): boolean {
+  if (activePaths.has(path.resolve(fullPath))) return true;
+  for (const id of activeJobIds) {
+    if (entry === id || entry.startsWith(`${id}.`)) return true;
+  }
+  return false;
+}
+
 class JobServiceImpl {
   private readonly emitter = new EventEmitter();
   private readonly queue: string[] = [];
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly latestSnapshots = new Map<string, JobProgressEvent>();
   private readonly graceTimers = new Map<string, NodeJS.Timeout>();
+  private readonly enhancedJobIds = new Set<string>();
   private sweeperInterval: NodeJS.Timeout | null = null;
   private lastPersistedProgress = new Map<string, number>();
+
+  public markJobEnhanced(jobId: string): void {
+    this.enhancedJobIds.add(jobId);
+  }
 
   constructor() {
     this.emitter.setMaxListeners(100);
@@ -231,23 +267,8 @@ class JobServiceImpl {
       jobId: job.id,
       status: job.status,
       progressPct: job.progressPct,
-      stage:
-        job.status === "done"
-          ? "done"
-          : job.status === "failed"
-            ? "failed"
-            : job.status === "cancelled"
-              ? "cancelled"
-              : job.status === "running"
-                ? "downloading"
-                : "queued",
-      ...(job.status === "done"
-        ? {
-          streamUrl: `/api/download/${job.id}/stream`,
-          outputFilename: job.outputFilename,
-          bytesTotal: job.bytesTotal,
-        }
-        : {}),
+      stage: STAGE_BY_JOB_STATUS[job.status] ?? "queued",
+      ...buildDoneJobExtras(job),
       ...(job.errorCode ? { errorCode: job.errorCode } : {}),
       ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
     };
@@ -348,6 +369,32 @@ class JobServiceImpl {
     }
   }
 
+  private async tryDeleteExpiredTempFile(
+    fullPath: string,
+    now: number,
+    maxAgeMs: number,
+  ): Promise<boolean> {
+    try {
+      const stat = await fsp.stat(fullPath);
+      if (!stat.isFile() || now - stat.mtimeMs < maxAgeMs) {
+        return false;
+      }
+      await fsp.unlink(fullPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private clearMissingTempFilepaths(): void {
+    const staleRows = jobsRepo.listNonRunningWithTempFile();
+    for (const row of staleRows) {
+      if (row.tempFilepath && !fs.existsSync(row.tempFilepath)) {
+        jobsRepo.clearTempFilepath(row.id);
+      }
+    }
+  }
+
   public async runSweep(maxAgeMs = getFileTtlMs()): Promise<SweepReport> {
     const tempDir = this.getTempDir();
     const now = Date.now();
@@ -356,45 +403,22 @@ class JobServiceImpl {
     );
     const activeJobIds = new Set(this.activeAbortControllers.keys());
 
-    let deletedFiles = 0;
     const deletedPaths: string[] = [];
+    const entries = await fsp.readdir(tempDir).catch(() => [] as string[]);
 
-    try {
-      const entries = await fsp.readdir(tempDir);
-      for (const entry of entries) {
-        const fullPath = path.join(tempDir, entry);
-        if (activePaths.has(path.resolve(fullPath))) continue;
-
-        // Skip files belonging to currently running jobs
-        const matchingActiveJob = Array.from(activeJobIds).some(
-          (id) => entry === id || entry.startsWith(`${id}.`),
-        );
-        if (matchingActiveJob) continue;
-
-        try {
-          const stat = await fsp.stat(fullPath);
-          if (stat.isFile() && now - stat.mtimeMs >= maxAgeMs) {
-            await fsp.unlink(fullPath);
-            deletedFiles += 1;
-            deletedPaths.push(fullPath);
-          }
-        } catch {
-          // Ignore file stat/unlink race
-        }
+    for (const entry of entries) {
+      const fullPath = path.join(tempDir, entry);
+      if (isJobActiveTempEntry(entry, fullPath, activePaths, activeJobIds)) {
+        continue;
       }
-    } catch {
-      // Ignore missing tempDir
+      if (await this.tryDeleteExpiredTempFile(fullPath, now, maxAgeMs)) {
+        deletedPaths.push(fullPath);
+      }
     }
 
+    const deletedFiles = deletedPaths.length;
     const clearedJobs = jobsRepo.clearTempFilepathsByPaths(deletedPaths);
-
-    // Also clear DB tempFilepath pointers whose files no longer exist
-    const staleRows = jobsRepo.listNonRunningWithTempFile();
-    for (const row of staleRows) {
-      if (row.tempFilepath && !fs.existsSync(row.tempFilepath)) {
-        jobsRepo.clearTempFilepath(row.id);
-      }
-    }
+    this.clearMissingTempFilepaths();
 
     if (deletedFiles > 0 || clearedJobs > 0) {
       logger.info("Temp directory sweep completed", {
@@ -452,22 +476,15 @@ class JobServiceImpl {
     }
   }
 
-  private async runJob(jobId: string, controller: AbortController): Promise<void> {
-    const record = jobsRepo.findWithVideoById(jobId);
-    if (!record) return;
+  private isStaleTempArtifact(entry: string): boolean {
+    const staleSuffixes = [".mp4", ".webm", ".mkv", ".mp3"];
+    return entry.includes(".part") || staleSuffixes.some((ext) => entry.endsWith(ext));
+  }
 
-    const { job, video } = record;
-    if (job.status !== "queued" && job.status !== "running") {
-      return;
-    }
-
-    const started = jobsRepo.transitionToRunning(jobId);
-    if (!started) return;
-
-    const tempDir = this.getTempDir();
-
-    // Aggressively clean up orphan part files and stale temp files from failed/cancelled jobs
-    // while preserving files belonging to currently running jobs or completed jobs waiting to be streamed
+  private async cleanupOrphanTempFiles(
+    tempDir: string,
+    currentJobId: string,
+  ): Promise<void> {
     try {
       const activeJobIds = new Set(this.activeAbortControllers.keys());
       const doneJobsWithFiles = new Set(
@@ -478,33 +495,20 @@ class JobServiceImpl {
       );
       const entries = await fsp.readdir(tempDir);
       for (const entry of entries) {
-        if (entry.includes(jobId)) continue;
-        const belongsToActive = Array.from(activeJobIds).some((id) => entry.startsWith(id));
+        if (entry.includes(currentJobId) || !this.isStaleTempArtifact(entry)) continue;
         const fullPath = path.resolve(path.join(tempDir, entry));
-        if (belongsToActive || doneJobsWithFiles.has(fullPath)) continue;
-
-        if (
-          entry.includes(".part") ||
-          entry.endsWith(".mp4") ||
-          entry.endsWith(".webm") ||
-          entry.endsWith(".mkv") ||
-          entry.endsWith(".mp3")
-        ) {
-          await fsp.unlink(fullPath).catch(() => undefined);
+        if (isJobActiveTempEntry(entry, fullPath, doneJobsWithFiles, activeJobIds)) {
+          continue;
         }
+        await fsp.unlink(fullPath).catch(() => undefined);
       }
     } catch {
       // Ignore cleanup error
     }
+  }
 
-    const finalOutputPath = path.join(
-      /*turbopackIgnore: true*/ tempDir,
-      `${jobId}.${job.targetContainer}`,
-    );
-    const canonicalUrl = `https://www.youtube.com/watch?v=${video.youtubeId}`;
-    const intermediatePaths: string[] = [];
-
-    const reportProgress = (
+  private createProgressReporter(jobId: string) {
+    return (
       pct: number,
       stage: JobStage,
       extra?: { speed?: string | null; etaSec?: number | null },
@@ -525,207 +529,342 @@ class JobServiceImpl {
         etaSec: extra?.etaSec ?? null,
       });
     };
+  }
+
+  private async executeAudioConversionJob(params: {
+    job: DownloadJobRow;
+    durationSec: number;
+    canonicalUrl: string;
+    tempDir: string;
+    finalOutputPath: string;
+    signal: AbortSignal;
+    reportProgress: ReturnType<JobServiceImpl["createProgressReporter"]>;
+  }): Promise<string[]> {
+    const { job, durationSec, canonicalUrl, tempDir, finalOutputPath, signal, reportProgress } = params;
+    const rawAudioPath = path.join(tempDir, `${job.id}.part.audio`);
+
+    reportProgress(0, "downloading_audio");
+    await ytdlpService.downloadStream({
+      canonicalUrl,
+      formatSelector: job.sourceFormatId,
+      outputPath: rawAudioPath,
+      signal,
+      onProgress: (sample) => {
+        reportProgress(sample.pct * 0.6, "downloading_audio", {
+          speed: sample.speed,
+          etaSec: sample.etaSec,
+        });
+      },
+    });
+
+    reportProgress(60, "converting");
+    await ffmpegService.transcodeAudio({
+      inputPath: rawAudioPath,
+      outputPath: finalOutputPath,
+      targetContainer: job.targetContainer as "mp3" | "m4a" | "opus" | "flac" | "wav",
+      bitrateKbps: job.targetBitrateKbps,
+      durationSec,
+      signal,
+      onProgress: (ffPct) => {
+        reportProgress(60 + ffPct * 0.39, "converting");
+      },
+    });
+
+    return [rawAudioPath];
+  }
+
+  private async executeMergedVideoJob(params: {
+    job: DownloadJobRow;
+    durationSec: number;
+    formats: FormatRow[];
+    canonicalUrl: string;
+    tempDir: string;
+    finalOutputPath: string;
+    signal: AbortSignal;
+    reportProgress: ReturnType<JobServiceImpl["createProgressReporter"]>;
+  }): Promise<string[]> {
+    const { job, durationSec, formats, canonicalUrl, tempDir, finalOutputPath, signal, reportProgress } = params;
+    const videoContainer =
+      job.targetContainer === "webm" || job.targetContainer === "mkv"
+        ? job.targetContainer
+        : "mp4";
+
+    const rawVideoPath = path.join(tempDir, `${job.id}.part.video`);
+    const rawAudioPath = path.join(tempDir, `${job.id}.part.audio`);
+
+    const sourceFormat =
+      (job.formatId ? formats.find((f) => f.id === job.formatId) : null) ??
+      formats.find((f) => f.formatId === job.sourceFormatId) ??
+      null;
+    const bestAudio = selectBestAudioFormat(formats, videoContainer);
+    const audioSelector = bestAudio?.formatId ?? "bestaudio";
+
+    let videoPct = 0;
+    let audioPct = 0;
+    let lastSpeed: string | null = null;
+    let lastEta: number | null = null;
+
+    const updateParallelProgress = () => {
+      const combined = Math.min(84.9, (videoPct * 0.75 + audioPct * 0.25) * 0.85);
+      reportProgress(combined, "downloading", { speed: lastSpeed, etaSec: lastEta });
+    };
+
+    reportProgress(0, "downloading");
+    await Promise.all([
+      ytdlpService.downloadStream({
+        canonicalUrl,
+        formatSelector: job.sourceFormatId,
+        outputPath: rawVideoPath,
+        signal,
+        onProgress: (sample) => {
+          videoPct = sample.pct;
+          if (sample.speed) lastSpeed = sample.speed;
+          if (sample.etaSec !== null) lastEta = sample.etaSec;
+          updateParallelProgress();
+        },
+      }),
+      ytdlpService.downloadStream({
+        canonicalUrl,
+        formatSelector: audioSelector,
+        outputPath: rawAudioPath,
+        signal,
+        onProgress: (sample) => {
+          audioPct = sample.pct;
+          updateParallelProgress();
+        },
+      }),
+    ]);
+
+    reportProgress(85, "merging");
+    await ffmpegService.mergeVideoAndAudio({
+      videoPath: rawVideoPath,
+      audioPath: rawAudioPath,
+      outputPath: finalOutputPath,
+      targetContainer: videoContainer,
+      audioCodec: bestAudio?.acodec ?? sourceFormat?.acodec ?? null,
+      durationSec,
+      signal,
+      onProgress: (ffPct) => {
+        reportProgress(85 + ffPct * 0.14, "merging");
+      },
+    });
+
+    return [rawVideoPath, rawAudioPath];
+  }
+
+  private async commitCompletedJob(
+    jobId: string,
+    youtubeId: string,
+    targetContainer: string,
+    finalOutputPath: string,
+  ): Promise<void> {
+    const stat = await fsp
+      .stat(/*turbopackIgnore: true*/ finalOutputPath)
+      .catch(() => null);
+    if (!stat || stat.size <= 0) {
+      throw new AppError({
+        code: ERROR_CODES.YTDLP_FAILED,
+        status: 502,
+        message: "Downloaded media file was empty or missing.",
+      });
+    }
+
+    const doneJob = jobsRepo.markDone(jobId, {
+      tempFilepath: finalOutputPath,
+      bytesTotal: stat.size,
+    });
 
     try {
-      const formats = formatsRepo.listByVideoId(video.id);
-      const sourceFormat =
-        (job.formatId ? formats.find((f) => f.id === job.formatId) : null) ??
-        formats.find((f) => f.formatId === job.sourceFormatId) ??
-        null;
+      historyRepo.upsertAndPrune({ jobId, bytesSent: stat.size });
+    } catch (historyErr) {
+      logger.warn("Failed to persist completed job into local SQLite history", {
+        jobId,
+        error: historyErr,
+      });
+    }
 
-      if (isAudioConversionContainer(job.targetContainer)) {
-        const rawAudioPath = path.join(tempDir, `${jobId}.part.audio`);
-        intermediatePaths.push(rawAudioPath);
+    if (doneJob) {
+      this.emitProgress({
+        jobId,
+        status: "done",
+        progressPct: 100,
+        stage: "done",
+        streamUrl: `/api/download/${jobId}/stream`,
+        outputFilename: doneJob.outputFilename,
+        bytesTotal: stat.size,
+      });
+    }
 
-        reportProgress(0, "downloading_audio");
-        await ytdlpService.downloadStream({
+    logger.info("Download job completed", {
+      jobId,
+      youtubeId,
+      targetContainer,
+      bytesTotal: stat.size,
+    });
+  }
+
+  private async executeJobTransfer(params: {
+    job: DownloadJobRow;
+    durationSec: number;
+    formats: FormatRow[];
+    canonicalUrl: string;
+    tempDir: string;
+    finalOutputPath: string;
+    signal: AbortSignal;
+    reportProgress: ReturnType<JobServiceImpl["createProgressReporter"]>;
+  }): Promise<string[]> {
+    const { job, durationSec, formats, canonicalUrl, tempDir, finalOutputPath, signal, reportProgress } = params;
+
+    if (isAudioConversionContainer(job.targetContainer)) {
+      return this.executeAudioConversionJob({
+        job,
+        durationSec,
+        canonicalUrl,
+        tempDir,
+        finalOutputPath,
+        signal,
+        reportProgress,
+      });
+    }
+
+    if (job.needsMerge) {
+      const isEnhanced = this.enhancedJobIds.has(job.id);
+      this.enhancedJobIds.delete(job.id);
+
+      if (!isEnhanced) {
+        return this.executeMergedVideoJob({
+          job,
+          durationSec,
+          formats,
           canonicalUrl,
-          formatSelector: job.sourceFormatId,
-          outputPath: rawAudioPath,
-          signal: controller.signal,
-          onProgress: (sample) => {
-            reportProgress(sample.pct * 0.6, "downloading_audio", {
-              speed: sample.speed,
-              etaSec: sample.etaSec,
-            });
-          },
-        });
-
-        reportProgress(60, "converting");
-        await ffmpegService.transcodeAudio({
-          inputPath: rawAudioPath,
-          outputPath: finalOutputPath,
-          targetContainer: job.targetContainer,
-          bitrateKbps: job.targetBitrateKbps,
-          durationSec: video.durationSec,
-          signal: controller.signal,
-          onProgress: (ffPct) => {
-            reportProgress(60 + ffPct * 0.39, "converting");
-          },
-        });
-      } else if (job.needsMerge) {
-        const videoContainer =
-          job.targetContainer === "webm" || job.targetContainer === "mkv"
-            ? job.targetContainer
-            : "mp4";
-
-        const rawVideoPath = path.join(tempDir, `${jobId}.part.video`);
-        const rawAudioPath = path.join(tempDir, `${jobId}.part.audio`);
-        intermediatePaths.push(rawVideoPath, rawAudioPath);
-
-        const bestAudio = selectBestAudioFormat(formats, videoContainer);
-        const audioSelector = bestAudio?.formatId ?? "bestaudio";
-
-        let videoPct = 0;
-        let audioPct = 0;
-        let lastSpeed: string | null = null;
-        let lastEta: number | null = null;
-
-        const updateParallelProgress = () => {
-          const combined = Math.min(84.9, (videoPct * 0.75 + audioPct * 0.25) * 0.85);
-          reportProgress(combined, "downloading", {
-            speed: lastSpeed,
-            etaSec: lastEta,
-          });
-        };
-
-        reportProgress(0, "downloading");
-        await Promise.all([
-          ytdlpService.downloadStream({
-            canonicalUrl,
-            formatSelector: job.sourceFormatId,
-            outputPath: rawVideoPath,
-            signal: controller.signal,
-            onProgress: (sample) => {
-              videoPct = sample.pct;
-              if (sample.speed) lastSpeed = sample.speed;
-              if (sample.etaSec !== null) lastEta = sample.etaSec;
-              updateParallelProgress();
-            },
-          }),
-          ytdlpService.downloadStream({
-            canonicalUrl,
-            formatSelector: audioSelector,
-            outputPath: rawAudioPath,
-            signal: controller.signal,
-            onProgress: (sample) => {
-              audioPct = sample.pct;
-              updateParallelProgress();
-            },
-          }),
-        ]);
-
-        reportProgress(85, "merging");
-        await ffmpegService.mergeVideoAndAudio({
-          videoPath: rawVideoPath,
-          audioPath: rawAudioPath,
-          outputPath: finalOutputPath,
-          targetContainer: videoContainer,
-          audioCodec: bestAudio?.acodec ?? sourceFormat?.acodec ?? null,
-          durationSec: video.durationSec,
-          signal: controller.signal,
-          onProgress: (ffPct) => {
-            reportProgress(85 + ffPct * 0.14, "merging");
-          },
-        });
-      } else {
-        reportProgress(0, "downloading");
-        await ytdlpService.downloadStream({
-          canonicalUrl,
-          formatSelector: job.sourceFormatId,
-          outputPath: finalOutputPath,
-          signal: controller.signal,
-          onProgress: (sample) => {
-            reportProgress(sample.pct * 0.99, "downloading", {
-              speed: sample.speed,
-              etaSec: sample.etaSec,
-            });
-          },
+          tempDir,
+          finalOutputPath,
+          signal,
+          reportProgress,
         });
       }
 
-      // Clean intermediate files right away
+      const preEnhancePath = path.join(tempDir, `${job.id}.part.pre_enhance.mp4`);
+      const mergedParts = await this.executeMergedVideoJob({
+        job,
+        durationSec,
+        formats,
+        canonicalUrl,
+        tempDir,
+        finalOutputPath: preEnhancePath,
+        signal,
+        reportProgress: (pct, stage, extra) =>
+          reportProgress(pct * 0.55, stage, extra),
+      });
+
+      reportProgress(56, "converting");
+      await ffmpegService.enhanceVideoQuality({
+        inputPath: preEnhancePath,
+        outputPath: finalOutputPath,
+        durationSec,
+        signal,
+        onProgress: (ffPct) => {
+          reportProgress(56 + ffPct * 0.43, "converting");
+        },
+      });
+      return [...mergedParts, preEnhancePath];
+    }
+
+    reportProgress(0, "downloading");
+    await ytdlpService.downloadStream({
+      canonicalUrl,
+      formatSelector: job.sourceFormatId,
+      outputPath: finalOutputPath,
+      signal,
+      onProgress: (sample) => {
+        reportProgress(sample.pct * 0.99, "downloading", {
+          speed: sample.speed,
+          etaSec: sample.etaSec,
+        });
+      },
+    });
+    return [];
+  }
+
+  private async handleRunJobFailure(
+    jobId: string,
+    finalOutputPath: string,
+    controller: AbortController,
+    err: unknown,
+  ): Promise<void> {
+    await this.deleteJobTempFiles(jobId, finalOutputPath);
+
+    const latest = jobsRepo.findById(jobId);
+    if (controller.signal.aborted || latest?.status === "cancelled") {
+      return;
+    }
+
+    const appError = normalizeError(err);
+    jobsRepo.markFailed(jobId, {
+      errorCode: appError.code,
+      errorMessage: appError.message,
+    });
+
+    this.emitProgress({
+      jobId,
+      status: "failed",
+      progressPct: latest?.progressPct ?? 0,
+      stage: "failed",
+      errorCode: appError.code,
+      errorMessage: appError.message,
+    });
+
+    logger.warn("Download job failed", {
+      jobId,
+      errorCode: appError.code,
+      cause: appError.message,
+      details: appError.details,
+    });
+  }
+
+  private async runJob(jobId: string, controller: AbortController): Promise<void> {
+    const record = jobsRepo.findWithVideoById(jobId);
+    if (!record) return;
+
+    const { job, video } = record;
+    if (job.status !== "queued" && job.status !== "running") return;
+    if (!jobsRepo.transitionToRunning(jobId)) return;
+
+    const tempDir = this.getTempDir();
+    await this.cleanupOrphanTempFiles(tempDir, jobId);
+
+    const finalOutputPath = path.join(
+      /*turbopackIgnore: true*/ tempDir,
+      `${jobId}.${job.targetContainer}`,
+    );
+    const canonicalUrl = `https://www.youtube.com/watch?v=${video.youtubeId}`;
+    const reportProgress = this.createProgressReporter(jobId);
+
+    try {
+      const formats = formatsRepo.listByVideoId(video.id);
+      const intermediatePaths = await this.executeJobTransfer({
+        job,
+        durationSec: video.durationSec,
+        formats,
+        canonicalUrl,
+        tempDir,
+        finalOutputPath,
+        signal: controller.signal,
+        reportProgress,
+      });
+
       for (const tempPart of intermediatePaths) {
         await fsp.unlink(tempPart).catch(() => undefined);
       }
 
-      const stat = await fsp
-        .stat(/*turbopackIgnore: true*/ finalOutputPath)
-        .catch(() => null);
-      if (!stat || stat.size <= 0) {
-        throw new AppError({
-          code: ERROR_CODES.YTDLP_FAILED,
-          status: 502,
-          message: "Downloaded media file was empty or missing.",
-        });
-      }
-
-      const doneJob = jobsRepo.markDone(jobId, {
-        tempFilepath: finalOutputPath,
-        bytesTotal: stat.size,
-      });
-
-      // Commit to local SQLite history immediately upon job completion
-      try {
-        historyRepo.upsertAndPrune({
-          jobId,
-          bytesSent: stat.size,
-        });
-      } catch (historyErr) {
-        logger.warn("Failed to persist completed job into local SQLite history", {
-          jobId,
-          error: historyErr,
-        });
-      }
-
-      if (doneJob) {
-        this.emitProgress({
-          jobId,
-          status: "done",
-          progressPct: 100,
-          stage: "done",
-          streamUrl: `/api/download/${jobId}/stream`,
-          outputFilename: doneJob.outputFilename,
-          bytesTotal: stat.size,
-        });
-      }
-
-      logger.info("Download job completed", {
+      await this.commitCompletedJob(
         jobId,
-        youtubeId: video.youtubeId,
-        targetContainer: job.targetContainer,
-        bytesTotal: stat.size,
-      });
+        video.youtubeId,
+        job.targetContainer,
+        finalOutputPath,
+      );
     } catch (err) {
-      await this.deleteJobTempFiles(jobId, finalOutputPath);
-
-      const latest = jobsRepo.findById(jobId);
-      if (controller.signal.aborted || latest?.status === "cancelled") {
-        // Already marked cancelled by cancel()
-        return;
-      }
-
-      const appError = normalizeError(err);
-      jobsRepo.markFailed(jobId, {
-        errorCode: appError.code,
-        errorMessage: appError.message,
-      });
-
-      this.emitProgress({
-        jobId,
-        status: "failed",
-        progressPct: latest?.progressPct ?? 0,
-        stage: "failed",
-        errorCode: appError.code,
-        errorMessage: appError.message,
-      });
-
-      logger.warn("Download job failed", {
-        jobId,
-        errorCode: appError.code,
-        cause: appError.message,
-        details: appError.details,
-      });
+      await this.handleRunJobFailure(jobId, finalOutputPath, controller, err);
     }
   }
 

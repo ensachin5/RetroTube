@@ -214,6 +214,79 @@ export class BatchService {
     }
   }
 
+  private mapVideoFormatsForPreset(
+    videoResult: Awaited<ReturnType<typeof fetchService.fetchMetadata>>,
+  ) {
+    const videoId = videoResult.video.id;
+    return [
+      ...videoResult.videoFormats.map((f) => ({
+        id: f.id,
+        videoId,
+        formatId: f.formatId,
+        kind: f.kind,
+        container: f.container,
+        vcodec: f.vcodec,
+        acodec: f.acodec,
+        resolution: f.resolution,
+        width: f.width,
+        height: f.height,
+        fps: f.fps,
+        bitrateKbps: f.bitrateKbps,
+        filesizeBytes: f.filesizeBytes,
+        isHdr: f.isHdr,
+        formatNote: f.formatNote,
+      })),
+      ...videoResult.audioFormats.map((f) => ({
+        id: f.id,
+        videoId,
+        formatId: f.formatId,
+        kind: f.kind,
+        container: f.container,
+        vcodec: null,
+        acodec: f.acodec,
+        resolution: null,
+        width: null,
+        height: null,
+        fps: null,
+        bitrateKbps: f.bitrateKbps,
+        filesizeBytes: f.filesizeBytes,
+        isHdr: false,
+        formatNote: f.formatNote,
+      })),
+    ];
+  }
+
+  private async copyItemToServerSaveDir(params: {
+    serverSaveDir: string;
+    batchId: string;
+    batchTitle: string;
+    itemId: number;
+    tempFilepath?: string | null;
+    outputFilename: string;
+  }): Promise<void> {
+    if (!params.serverSaveDir || !params.tempFilepath) return;
+    try {
+      const saveDir = path.resolve(
+        params.serverSaveDir,
+        sanitizeFilenameSegment(params.batchTitle),
+      );
+      await fsp.mkdir(saveDir, { recursive: true });
+      const destPath = path.join(saveDir, params.outputFilename);
+      await fsp.copyFile(params.tempFilepath, destPath);
+      logger.info("Saved batch item to server directory", {
+        batchId: params.batchId,
+        itemId: params.itemId,
+        destPath,
+      });
+    } catch (saveErr) {
+      logger.warn("Failed to copy item to SERVER_SAVE_DIR", {
+        batchId: params.batchId,
+        itemId: params.itemId,
+        error: saveErr,
+      });
+    }
+  }
+
   private async processItem(
     batchId: string,
     item: BatchItemRow,
@@ -240,42 +313,7 @@ export class BatchService {
       const videoResult = await fetchService.fetchMetadata(canonicalUrl, `batch-${item.id}`);
 
       const matched = matchFormatForPreset(
-        [
-          ...videoResult.videoFormats.map((f) => ({
-            id: f.id,
-            videoId: videoResult.video.id,
-            formatId: f.formatId,
-            kind: f.kind,
-            container: f.container,
-            vcodec: f.vcodec,
-            acodec: f.acodec,
-            resolution: f.resolution,
-            width: f.width,
-            height: f.height,
-            fps: f.fps,
-            bitrateKbps: f.bitrateKbps,
-            filesizeBytes: f.filesizeBytes,
-            isHdr: f.isHdr,
-            formatNote: f.formatNote,
-          })),
-          ...videoResult.audioFormats.map((f) => ({
-            id: f.id,
-            videoId: videoResult.video.id,
-            formatId: f.formatId,
-            kind: f.kind,
-            container: f.container,
-            vcodec: null,
-            acodec: f.acodec,
-            resolution: null,
-            width: null,
-            height: null,
-            fps: null,
-            bitrateKbps: f.bitrateKbps,
-            filesizeBytes: f.filesizeBytes,
-            isHdr: false,
-            formatNote: f.formatNote,
-          })),
-        ],
+        this.mapVideoFormatsForPreset(videoResult),
         batch.qualityPreset,
         batch.kind,
         batch.targetContainer,
@@ -315,8 +353,6 @@ export class BatchService {
       });
 
       batchItemsRepo.updateStatus(item.id, "running", { jobId });
-
-      // Enqueue job and listen to progress
       jobService.enqueue(jobId);
 
       const result = await jobService.waitForJobCompletion(jobId, (evt) => {
@@ -335,55 +371,39 @@ export class BatchService {
         });
       });
 
-      if (result.status === "done") {
-        const finishedJob = jobsRepo.findById(jobId);
-
-        // Optional server save directory
-        if (env.SERVER_SAVE_DIR && finishedJob?.tempFilepath) {
-          try {
-            const saveDir = path.resolve(
-              env.SERVER_SAVE_DIR,
-              sanitizeFilenameSegment(batch.title),
-            );
-            await fsp.mkdir(saveDir, { recursive: true });
-            const destPath = path.join(saveDir, outputFilename);
-            await fsp.copyFile(finishedJob.tempFilepath, destPath);
-            logger.info("Saved batch item to server directory", {
-              batchId,
-              itemId: item.id,
-              destPath,
-            });
-          } catch (saveErr) {
-            logger.warn("Failed to copy item to SERVER_SAVE_DIR", {
-              batchId,
-              itemId: item.id,
-              error: saveErr,
-            });
-          }
-        }
-
-        batchItemsRepo.updateStatus(item.id, "done", { jobId });
-        this.emitBatchEvent(batchId, {
-          type: "item_done",
-          batchId,
-          data: {
-            itemId: item.id,
-            youtubeId: item.youtubeId,
-            status: "done",
-            streamUrl: `/api/download/${jobId}/stream`,
-            outputFilename,
-            actualFormat: matched.actualQuality,
-            bytesTotal: result.bytesTotal,
-          },
-        });
-      } else {
-        // Job failed or cancelled
+      if (result.status !== "done") {
         await this.handleItemFailure(
           batchId,
           item,
           result.errorCode || "DOWNLOAD_FAILED",
         );
+        return;
       }
+
+      const finishedJob = jobsRepo.findById(jobId);
+      await this.copyItemToServerSaveDir({
+        serverSaveDir: env.SERVER_SAVE_DIR,
+        batchId,
+        batchTitle: batch.title,
+        itemId: item.id,
+        tempFilepath: finishedJob?.tempFilepath,
+        outputFilename,
+      });
+
+      batchItemsRepo.updateStatus(item.id, "done", { jobId });
+      this.emitBatchEvent(batchId, {
+        type: "item_done",
+        batchId,
+        data: {
+          itemId: item.id,
+          youtubeId: item.youtubeId,
+          status: "done",
+          streamUrl: `/api/download/${jobId}/stream`,
+          outputFilename,
+          actualFormat: matched.actualQuality,
+          bytesTotal: result.bytesTotal,
+        },
+      });
     } catch (itemErr) {
       const appErr =
         itemErr instanceof AppError

@@ -18,7 +18,7 @@ export function getOrCreateRequestId(request: Request): string {
   return globalThis.crypto.randomUUID();
 }
 
-export function getClientIp(request: Request): string {
+function getClientIp(request: Request): string {
   const forwardedFor = request.headers.get("x-forwarded-for");
   if (forwardedFor) {
     const first = forwardedFor.split(",")[0]?.trim();
@@ -104,7 +104,7 @@ export function jsonOk<T>(data: T, requestId: string, status = 200): NextRespons
   });
 }
 
-export const MIME_TYPE_BY_CONTAINER: Record<string, string> = {
+const MIME_TYPE_BY_CONTAINER: Record<string, string> = {
   mp4: "video/mp4",
   webm: "video/webm",
   mkv: "video/x-matroska",
@@ -125,6 +125,27 @@ export interface ParsedByteRange {
   end: number;
 }
 
+function parseSuffixRange(endRaw: string, fileSize: number): ParsedByteRange | null {
+  const suffixLength = Number(endRaw);
+  if (!Number.isInteger(suffixLength) || suffixLength <= 0) return null;
+  return {
+    start: Math.max(0, fileSize - suffixLength),
+    end: fileSize - 1,
+  };
+}
+
+function parseStartEndRange(
+  startRaw: string,
+  endRaw: string,
+  fileSize: number,
+): ParsedByteRange | null {
+  const start = Number(startRaw);
+  const end = endRaw ? Math.min(Number(endRaw), fileSize - 1) : fileSize - 1;
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
+  if (start < 0 || start >= fileSize || end < start) return null;
+  return { start, end };
+}
+
 export function parseRangeHeader(
   rangeHeader: string,
   fileSize: number,
@@ -133,29 +154,9 @@ export function parseRangeHeader(
   const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
   if (!match) return null;
 
-  const [, startRaw, endRaw] = match;
+  const startRaw = match[1] ?? "";
+  const endRaw = match[2] ?? "";
   if (!startRaw && !endRaw) return null;
-
-  if (!startRaw && endRaw) {
-    // Suffix byte-range: bytes=-500
-    const suffixLength = Number(endRaw);
-    if (!Number.isInteger(suffixLength) || suffixLength <= 0) return null;
-    const start = Math.max(0, fileSize - suffixLength);
-    return { start, end: fileSize - 1 };
-  }
-
-  const start = Number(startRaw);
-  const end = endRaw ? Math.min(Number(endRaw), fileSize - 1) : fileSize - 1;
-
-  if (
-    !Number.isInteger(start) ||
-    !Number.isInteger(end) ||
-    start < 0 ||
-    start >= fileSize ||
-    end < start
-  ) {
-    return null;
-  }
-
-  return { start, end };
+  if (!startRaw) return parseSuffixRange(endRaw, fileSize);
+  return parseStartEndRange(startRaw, endRaw, fileSize);
 }

@@ -1,6 +1,6 @@
 import { AppError, ERROR_CODES } from "./errors";
 
-export const ALLOWED_YOUTUBE_HOSTS = new Set([
+const ALLOWED_YOUTUBE_HOSTS = new Set([
   "youtube.com",
   "www.youtube.com",
   "m.youtube.com",
@@ -37,82 +37,69 @@ export interface ValidatedYouTubeUrl {
   playlistId?: string;
 }
 
+function throwInvalidUrl(message: string): never {
+  throw new AppError({
+    code: ERROR_CODES.INVALID_URL,
+    status: 400,
+    message,
+  });
+}
+
+function ensureInputUrlHasScheme(trimmed: string): string {
+  if (HAS_SCHEME_REGEX.test(trimmed)) {
+    return trimmed;
+  }
+  const firstSlash = trimmed.indexOf("/");
+  const hostPart = (
+    firstSlash === -1 ? trimmed : trimmed.slice(0, firstSlash)
+  ).toLowerCase();
+  if (!ALLOWED_YOUTUBE_HOSTS.has(hostPart)) {
+    throwInvalidUrl(
+      "Please enter a valid YouTube URL (youtube.com, youtu.be, shorts, or music.youtube.com).",
+    );
+  }
+  return `https://${trimmed}`;
+}
+
+function isAllowedPort(parsed: URL): boolean {
+  if (parsed.port === "") return true;
+  if (parsed.protocol === "https:" && parsed.port === "443") return true;
+  return parsed.protocol === "http:" && parsed.port === "80";
+}
+
+function assertValidYouTubeUrlParts(parsed: URL): void {
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throwInvalidUrl("Only HTTP and HTTPS YouTube URLs are allowed.");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throwInvalidUrl("URLs containing embedded credentials are not allowed.");
+  }
+  if (!isAllowedPort(parsed)) {
+    throwInvalidUrl("Non-standard ports are not allowed in YouTube URLs.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_YOUTUBE_HOSTS.has(host)) {
+    throwInvalidUrl(
+      "Unsupported host. Only youtube.com, youtu.be, m.youtube.com, and music.youtube.com links are allowed.",
+    );
+  }
+}
+
 function normalizeInputUrl(rawInput: string): URL {
   const trimmed = rawInput.trim();
   if (!trimmed || trimmed.length > 2048) {
-    throw new AppError({
-      code: ERROR_CODES.INVALID_URL,
-      status: 400,
-      message: "Please enter a valid YouTube link.",
-    });
+    throwInvalidUrl("Please enter a valid YouTube link.");
   }
 
-  let candidate = trimmed;
-  if (!HAS_SCHEME_REGEX.test(trimmed)) {
-    const firstSlash = trimmed.indexOf("/");
-    const hostPart = (
-      firstSlash === -1 ? trimmed : trimmed.slice(0, firstSlash)
-    ).toLowerCase();
-    if (!ALLOWED_YOUTUBE_HOSTS.has(hostPart)) {
-      throw new AppError({
-        code: ERROR_CODES.INVALID_URL,
-        status: 400,
-        message:
-          "Please enter a valid YouTube URL (youtube.com, youtu.be, shorts, or music.youtube.com).",
-      });
-    }
-    candidate = `https://${trimmed}`;
-  }
-
+  const candidate = ensureInputUrlHasScheme(trimmed);
   let parsed: URL;
   try {
     parsed = new URL(candidate);
   } catch {
-    throw new AppError({
-      code: ERROR_CODES.INVALID_URL,
-      status: 400,
-      message: "The URL format could not be parsed.",
-    });
+    throwInvalidUrl("The URL format could not be parsed.");
   }
 
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new AppError({
-      code: ERROR_CODES.INVALID_URL,
-      status: 400,
-      message: "Only HTTP and HTTPS YouTube URLs are allowed.",
-    });
-  }
-
-  if (parsed.username !== "" || parsed.password !== "") {
-    throw new AppError({
-      code: ERROR_CODES.INVALID_URL,
-      status: 400,
-      message: "URLs containing embedded credentials are not allowed.",
-    });
-  }
-
-  if (
-    parsed.port !== "" &&
-    !(parsed.protocol === "https:" && parsed.port === "443") &&
-    !(parsed.protocol === "http:" && parsed.port === "80")
-  ) {
-    throw new AppError({
-      code: ERROR_CODES.INVALID_URL,
-      status: 400,
-      message: "Non-standard ports are not allowed in YouTube URLs.",
-    });
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (!ALLOWED_YOUTUBE_HOSTS.has(host)) {
-    throw new AppError({
-      code: ERROR_CODES.INVALID_URL,
-      status: 400,
-      message:
-        "Unsupported host. Only youtube.com, youtu.be, m.youtube.com, and music.youtube.com links are allowed.",
-    });
-  }
-
+  assertValidYouTubeUrlParts(parsed);
   return parsed;
 }
 
@@ -172,27 +159,59 @@ function extractPlaylistIdFromUrl(url: URL): string | null {
   return null;
 }
 
+function isPlaylistUrlPath(pathname: string): boolean {
+  return (
+    pathname === "/playlist" ||
+    pathname.startsWith("/playlist/") ||
+    pathname === "/watch_videos"
+  );
+}
+
+function buildCanonicalUrls(
+  isMusic: boolean,
+  videoId: string | null,
+  playlistId: string | null,
+) {
+  const canonicalHost = isMusic ? "music.youtube.com" : "www.youtube.com";
+  return {
+    canonicalHost,
+    canonicalVideoUrl: videoId ? `https://${canonicalHost}/watch?v=${videoId}` : undefined,
+    canonicalPlaylistUrl: playlistId
+      ? `https://${canonicalHost}/playlist?list=${playlistId}`
+      : undefined,
+  };
+}
+
+function buildPlaylistResult(
+  host: string,
+  isMusic: boolean,
+  playlistId: string | null,
+  canonicalPlaylistUrl: string | undefined,
+  rawInput: string,
+): ParsedYouTubeUrl {
+  const resolvedPlaylistUrl = canonicalPlaylistUrl ?? rawInput;
+  return {
+    type: "playlist",
+    playlistId: playlistId ?? "watch_videos",
+    canonicalUrl: resolvedPlaylistUrl,
+    canonicalPlaylistUrl: resolvedPlaylistUrl,
+    hostname: host,
+    isShorts: false,
+    isMusic,
+  };
+}
+
 export function parseYouTubeUrl(rawInput: string): ParsedYouTubeUrl {
   const parsed = normalizeInputUrl(rawInput);
   const host = parsed.hostname.toLowerCase();
   const isMusic = host === "music.youtube.com";
   const { videoId, isShorts } = extractVideoIdFromUrl(parsed);
   const playlistId = extractPlaylistIdFromUrl(parsed);
+  const { canonicalHost, canonicalVideoUrl, canonicalPlaylistUrl } =
+    buildCanonicalUrls(isMusic, videoId, playlistId);
+  const isPlaylistPath = isPlaylistUrlPath(parsed.pathname);
 
-  const canonicalHost = isMusic ? "music.youtube.com" : "www.youtube.com";
-  const canonicalVideoUrl = videoId
-    ? `https://${canonicalHost}/watch?v=${videoId}`
-    : undefined;
-  const canonicalPlaylistUrl = playlistId
-    ? `https://${canonicalHost}/playlist?list=${playlistId}`
-    : undefined;
-
-  const isPlaylistPath =
-    parsed.pathname === "/playlist" ||
-    parsed.pathname.startsWith("/playlist/") ||
-    parsed.pathname === "/watch_videos";
-
-  if (videoId && playlistId && !isPlaylistPath) {
+  if (playlistId && !isPlaylistPath && videoId) {
     return {
       type: "combined",
       videoId,
@@ -207,22 +226,14 @@ export function parseYouTubeUrl(rawInput: string): ParsedYouTubeUrl {
   }
 
   if (playlistId || isPlaylistPath) {
-    return {
-      type: "playlist",
-      playlistId: playlistId ?? "watch_videos",
-      canonicalUrl: canonicalPlaylistUrl ?? rawInput,
-      canonicalPlaylistUrl: canonicalPlaylistUrl ?? rawInput,
-      hostname: host,
-      isShorts: false,
-      isMusic,
-    };
+    return buildPlaylistResult(host, isMusic, playlistId, canonicalPlaylistUrl, rawInput);
   }
 
-  if (videoId) {
+  if (videoId && canonicalVideoUrl) {
     return {
       type: "video",
       videoId,
-      canonicalUrl: canonicalVideoUrl!,
+      canonicalUrl: canonicalVideoUrl,
       canonicalVideoUrl,
       hostname: host,
       isShorts,
@@ -230,11 +241,7 @@ export function parseYouTubeUrl(rawInput: string): ParsedYouTubeUrl {
     };
   }
 
-  throw new AppError({
-    code: ERROR_CODES.INVALID_URL,
-    status: 400,
-    message: "Could not find a valid YouTube video ID or playlist ID in that URL.",
-  });
+  throwInvalidUrl("Could not find a valid YouTube video ID or playlist ID in that URL.");
 }
 
 export function validateAndParseYouTubeUrl(rawInput: string): ValidatedYouTubeUrl {

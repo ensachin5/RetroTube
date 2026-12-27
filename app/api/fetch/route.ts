@@ -16,6 +16,6 @@ export const POST = withApiHandler({ route: "/api/fetch" }, async (request, ctx)
   const env = getEnv();
   getRateLimiter().enforce("fetch", ctx.clientIp, env.RATE_LIMIT_FETCH_PER_MIN);
 
-  const result = await fetchService.fetchMetadata(body.url, ctx.requestId);
+  const result = await fetchService.fetchMetadata(body.url, ctx.requestId, request.signal);
   return jsonOk(result, ctx.requestId, 200);
 });
