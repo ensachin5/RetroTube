@@ -38,8 +38,8 @@ export function Button({
 }: ButtonProps) {
   const baseClass =
     variant === "ghost"
-      ? "inline-flex items-center justify-center gap-2 rounded-md border-2 font-display font-bold tracking-wide transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-      : "retro-btn inline-flex items-center justify-center gap-2 rounded-md font-display font-bold tracking-wide cursor-pointer";
+      ? "inline-flex items-center justify-center gap-2 rounded-[2px] border-2 font-display font-bold uppercase tracking-wider transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+      : "retro-btn inline-flex items-center justify-center gap-2 rounded-[2px] font-display font-bold uppercase tracking-wider cursor-pointer";
 
   return (
     <button

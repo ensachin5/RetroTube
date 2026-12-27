@@ -41,7 +41,6 @@ export interface EnqueueDownloadInput {
   sourceFormatId?: string | null;
   targetContainer?: TargetContainer | null;
   audioBitrateKbps?: number | null;
-  enhance?: boolean;
 }
 
 export interface EnqueueDownloadResult {
@@ -241,12 +240,10 @@ export const downloadService = {
     await diskService.assertSufficientDisk(estimatedBytes);
 
     const jobId = globalThis.crypto.randomUUID();
-    const shouldEnhance = Boolean(input.enhance) && !AUDIO_TARGETS.has(plan.targetContainer as TargetContainer);
-    const qualityTag = shouldEnhance ? "1080p Enhanced" : plan.qualityTag;
     const outputFilename = buildSafeOutputFilename({
       title: video.title,
-      qualityTag,
-      extension: shouldEnhance ? "mp4" : plan.targetContainer,
+      qualityTag: plan.qualityTag,
+      extension: plan.targetContainer,
     });
 
     jobsRepo.create({
@@ -254,18 +251,14 @@ export const downloadService = {
       videoId: video.id,
       formatId: effectiveFormat.id,
       sourceFormatId: effectiveFormat.formatId,
-      targetContainer: shouldEnhance ? "mp4" : plan.targetContainer,
+      targetContainer: plan.targetContainer,
       targetBitrateKbps: plan.targetBitrateKbps,
-      needsMerge: shouldEnhance ? true : plan.needsMerge,
+      needsMerge: plan.needsMerge,
       status: "queued",
       progressPct: 0,
       outputFilename,
       createdAt: Date.now(),
     });
-
-    if (shouldEnhance) {
-      jobService.markJobEnhanced(jobId);
-    }
 
     jobService.enqueue(jobId);
 

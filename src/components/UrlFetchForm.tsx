@@ -58,9 +58,13 @@ export function UrlFetchForm({
         onClipboardFallback?.("Clipboard is empty. Copy a YouTube link first.");
         return;
       }
-      setUrl(text.trim());
+      const trimmed = text.trim();
+      setUrl(trimmed);
       setValidationError(null);
       inputRef.current?.focus();
+      if (validateYouTubeUrlClient(trimmed).ok) {
+        onFetch(trimmed);
+      }
     } catch {
       inputRef.current?.focus();
       onClipboardFallback?.(
@@ -101,11 +105,11 @@ export function UrlFetchForm({
             }}
             onPaste={(e) => {
               const pasted = e.clipboardData.getData("text").trim();
-              if (pasted) {
-                const check = validateYouTubeUrlClient(pasted);
-                if (check.ok) {
-                  setValidationError(null);
-                }
+              if (pasted && validateYouTubeUrlClient(pasted).ok) {
+                setUrl(pasted);
+                setValidationError(null);
+                e.preventDefault();
+                onFetch(pasted);
               }
             }}
             className={url ? "pr-12" : ""}
@@ -150,17 +154,22 @@ export function UrlFetchForm({
       </div>
 
       {validationError ? (
-        <p
+        <div
           id="url-validation-error"
           role="alert"
           aria-live="assertive"
-          className="rounded-md border-2 border-[var(--border-error)] bg-[var(--bg-error)] px-3 py-2 text-sm font-semibold text-[var(--text-ink)]"
+          className="flex items-start gap-2.5 rounded-[2px] border-2 border-[var(--border-ink)] bg-[var(--bg-error)] px-3 py-2.5 shadow-[var(--shadow-retro-sm)]"
         >
-          {validationError}
-        </p>
+          <span className="shrink-0 border border-[var(--border-ink)] bg-[var(--accent-tomato)] px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-widest text-[var(--on-tomato)]">
+            ERR
+          </span>
+          <p className="text-sm font-semibold text-[var(--text-ink)] leading-snug">
+            {validationError}
+          </p>
+        </div>
       ) : (
-        <p id="url-input-hint" className="text-xs sm:text-sm text-[var(--text-muted)]">
-          Supports single videos, playlists, Shorts, and music.youtube.com.
+        <p id="url-input-hint" className="font-mono text-xs text-[var(--text-muted)]">
+          INPUT // youtube.com • youtu.be • shorts • music.youtube.com • playlists
         </p>
       )}
     </form>

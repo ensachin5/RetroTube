@@ -9,13 +9,13 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   ref,
 ) {
   const errorBorder = hasError
-    ? "border-[var(--border-error)] ring-2 ring-[var(--border-error)]/30"
+    ? "border-[var(--border-error)] bg-[var(--bg-error)]"
     : "";
 
   return (
     <input
       ref={ref}
-      className={`retro-input min-h-12 w-full rounded-md px-3.5 py-2.5 text-base font-medium leading-snug ${errorBorder} ${className}`.trim()}
+      className={`retro-input min-h-12 w-full rounded-[2px] px-3.5 py-2.5 text-base font-medium leading-snug ${errorBorder} ${className}`.trim()}
       {...props}
     />
   );

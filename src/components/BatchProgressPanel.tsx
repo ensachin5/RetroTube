@@ -219,7 +219,7 @@ function BatchItemStatusBadge({
   return badge ? <Badge tone={badge.tone}>{badge.label}</Badge> : null;
 }
 
-function BatchItemSubtitle({ item }: { item: BatchItemView }) {
+function BatchItemSubtitle({ item }: { item: BatchItemState }) {
   if (item.status === "done") {
     return (
       <span className="text-[11px] text-[var(--text-muted)] font-semibold">
@@ -241,7 +241,7 @@ function BatchTrackItemRow({
   item,
   activeItemProgress,
 }: {
-  item: BatchItemView;
+  item: BatchItemState;
   activeItemProgress: ActiveItemProgress | null;
 }) {
   const isRunning = item.status === "running" || activeItemProgress?.itemId === item.id;

@@ -48,12 +48,33 @@ h4,
   outline-offset: 2px;
 }
 
-/* Halftone dot matrix & paper texture */
+/* Analog grid & dot-matrix paper texture */
 .retro-backdrop {
   position: relative;
   background-color: var(--bg-canvas);
-  background-image: radial-gradient(var(--halftone-dot) 1.15px, transparent 1.15px);
-  background-size: 16px 16px;
+  background-image:
+    linear-gradient(to right, rgba(20, 18, 16, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(20, 18, 16, 0.03) 1px, transparent 1px),
+    radial-gradient(var(--halftone-dot) 1px, transparent 1px);
+  background-size:
+    32px 32px,
+    32px 32px,
+    16px 16px;
+}
+
+/* Classic TDK / Maxell tri-band cassette label stripe */
+.retro-tape-stripe {
+  height: 5px;
+  background: linear-gradient(
+    90deg,
+    var(--accent-tomato) 0%,
+    var(--accent-tomato) 33.33%,
+    var(--accent-mustard) 33.33%,
+    var(--accent-mustard) 66.66%,
+    var(--accent-teal) 66.66%,
+    var(--accent-teal) 100%
+  );
+  border-bottom: 2px solid var(--border-ink);
 }
 
 .retro-card {

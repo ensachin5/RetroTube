@@ -4,6 +4,7 @@ import { ensureYtDlpBinary } from "@/lib/binaries";
 import { getEnv, type AppEnv } from "@/lib/env";
 import { AppError, ERROR_CODES } from "@/lib/errors";
 import type { RawYtDlpInfo } from "./format.normalizer";
+import { fetchInnertubeVideoFast } from "./innertube.service";
 import { runSpawnedCommand } from "./process.util";
 
 function resolveTempCookieDir(): string {
@@ -249,6 +250,21 @@ export function mapYtDlpStderrToError(stderr: string): AppError {
 export const ytdlpService = {
   async inspectVideo(canonicalUrl: string, signal?: AbortSignal): Promise<RawYtDlpInfo> {
     const env = getEnv();
+
+    if (!process.env.VITEST && !env.YTDLP_PROXY) {
+      const fastInfo = await fetchInnertubeVideoFast(canonicalUrl, signal);
+      if (fastInfo) {
+        if (fastInfo.is_live === true || fastInfo.live_status === "is_live") {
+          throw new AppError({
+            code: ERROR_CODES.LIVE_STREAM,
+            status: 422,
+            message: "Live streams cannot be downloaded while broadcasting.",
+          });
+        }
+        return fastInfo;
+      }
+    }
+
     const ytDlpPath = await ensureYtDlpBinary();
 
     const buildArgs = (options?: {
@@ -292,12 +308,16 @@ export const ytdlpService = {
       ? buildArgs({ clientOverride: "android_vr,tv_samsung", fastInnertube: true })
       : buildArgs();
 
+    const primaryTimeoutMs = canUseFastInnertube
+      ? Math.min(env.YTDLP_FETCH_TIMEOUT_MS, 10_000)
+      : env.YTDLP_FETCH_TIMEOUT_MS;
+
     let result;
     try {
       result = await runSpawnedCommand({
         command: ytDlpPath,
         args: primaryArgs,
-        timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
+        timeoutMs: primaryTimeoutMs,
         signal,
       });
     } catch (err) {
@@ -309,14 +329,6 @@ export const ytdlpService = {
       });
     }
 
-    if (result.timedOut) {
-      throw new AppError({
-        code: ERROR_CODES.TIMEOUT,
-        status: 504,
-        message: "Fetching video metadata timed out. Please try again.",
-      });
-    }
-
     if (result.aborted) {
       throw new AppError({
         code: ERROR_CODES.JOB_CANCELLED,
@@ -325,57 +337,18 @@ export const ytdlpService = {
       });
     }
 
-    const parseSuccessfulJson = (res: {
-      code: number | null;
-      stdout: string;
-      stderr: string;
-    }): RawYtDlpInfo | null => {
-      if (res.code !== 0) return null;
+    const isSuccessful = (res: { code: number | null; stdout: string; stderr: string }) => {
+      if (res.code !== 0) return false;
       const trimmed = (res.stdout || "").trim();
-      if (!trimmed || trimmed === "null") return null;
-      if ((res.stderr || "").includes("Requested format is not available")) return null;
+      if (!trimmed || trimmed === "null") return false;
+      if ((res.stderr || "").includes("Requested format is not available")) return false;
       try {
-        const p = JSON.parse(trimmed) as RawYtDlpInfo;
-        if (p && typeof p === "object" && p.id && Array.isArray(p.formats) && p.formats.length > 0) {
-          return p;
-        }
-        return null;
+        const p = JSON.parse(trimmed);
+        return Boolean(p && typeof p === "object" && p.id && Array.isArray(p.formats) && p.formats.length > 0);
       } catch {
-        return null;
+        return false;
       }
     };
-
-    const getMaxVideoHeight = (info: RawYtDlpInfo | null): number => {
-      if (!info?.formats) return 0;
-      let maxH = 0;
-      for (const f of info.formats) {
-        if (typeof f.height === "number" && f.height > maxH) {
-          maxH = f.height;
-        }
-      }
-      return maxH;
-    };
-
-    const isSuccessful = (res: { code: number | null; stdout: string; stderr: string }) =>
-      parseSuccessfulJson(res) !== null;
-
-    // If fast Innertube only returned low quality (< 720p), check full web extraction for HD/4K formats
-    const fastParsed = canUseFastInnertube ? parseSuccessfulJson(result) : null;
-    if (fastParsed && getMaxVideoHeight(fastParsed) < 720 && !signal?.aborted) {
-      const fullResult = await runSpawnedCommand({
-        command: ytDlpPath,
-        args: buildArgs(),
-        timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
-        signal,
-      });
-      const fullParsed = parseSuccessfulJson(fullResult);
-      if (
-        fullParsed &&
-        getMaxVideoHeight(fullParsed) > getMaxVideoHeight(fastParsed)
-      ) {
-        result = fullResult;
-      }
-    }
 
     const RETRYABLE_ERROR_CODES = new Set<string>([
       ERROR_CODES.RATE_LIMITED,
@@ -387,44 +360,29 @@ export const ytdlpService = {
       const isFormatError = (result.stderr || "").includes("Requested format is not available");
       const hasCookies = resolveCookiesArgs(env).length > 0;
 
-      if (RETRYABLE_ERROR_CODES.has(mappedError.code) || isFormatError) {
-        // Fallback to full web/JS-challenge extraction
-        if (canUseFastInnertube) {
-          const fullResult = await runSpawnedCommand({
-            command: ytDlpPath,
-            args: buildArgs(),
-            timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
-            signal,
-          });
-          if (isSuccessful(fullResult)) {
-            result = fullResult;
-          }
-        }
-
-        if (!isSuccessful(result) && hasCookies && !signal?.aborted) {
-          const noCookiesResult = await runSpawnedCommand({
-            command: ytDlpPath,
-            args: buildArgs({ omitCookies: true }),
-            timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
-            signal,
-          });
-          if (isSuccessful(noCookiesResult)) {
-            result = noCookiesResult;
-          }
-        }
-
-        if (!isSuccessful(result) && !signal?.aborted) {
-          const fallbackResult = await runSpawnedCommand({
-            command: ytDlpPath,
-            args: buildArgs({ clientOverride: "tv_samsung,visionos", omitCookies: true }),
-            timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
-            signal,
-          });
-          if (isSuccessful(fallbackResult)) {
-            result = fallbackResult;
-          }
+      if (result.timedOut || RETRYABLE_ERROR_CODES.has(mappedError.code) || isFormatError) {
+        // Single fallback to full web/JS-challenge extraction (without cookies if cookies failed)
+        const fallbackArgs = buildArgs({
+          omitCookies: hasCookies && !canUseFastInnertube,
+        });
+        const fallbackResult = await runSpawnedCommand({
+          command: ytDlpPath,
+          args: fallbackArgs,
+          timeoutMs: env.YTDLP_FETCH_TIMEOUT_MS,
+          signal,
+        });
+        if (isSuccessful(fallbackResult) || !result.timedOut) {
+          result = fallbackResult;
         }
       }
+    }
+
+    if (result.timedOut) {
+      throw new AppError({
+        code: ERROR_CODES.TIMEOUT,
+        status: 504,
+        message: "Fetching video metadata timed out. Please try again.",
+      });
     }
 
     if (result.code !== 0 || !result.stdout || result.stdout.trim() === "null") {

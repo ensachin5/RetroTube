@@ -4,7 +4,8 @@ import Link from "next/link";
 
 export function RetroHeader() {
   return (
-    <header className="sticky top-0 md:static z-30 border-b-2 border-[var(--border-ink)] bg-[var(--bg-surface)]/95 backdrop-blur-sm pt-[max(0.25rem,env(safe-area-inset-top))]">
+    <header className="sticky top-0 md:static z-30 border-b-2 border-[var(--border-ink)] bg-[var(--bg-surface)] pt-[max(0px,env(safe-area-inset-top))]">
+      <div className="retro-tape-stripe" aria-hidden="true" />
       <div className="mx-auto flex w-full max-w-5xl items-center justify-between gap-2 px-3 py-2.5 sm:px-6">
         <Link
           href="/"
@@ -53,8 +54,16 @@ export function RetroHeader() {
 
         <nav aria-label="Primary navigation" className="flex items-center gap-2">
           <Link
+            href="/"
+            prefetch={true}
+            className="retro-btn min-h-11 inline-flex items-center justify-center rounded-[2px] bg-[var(--bg-surface)] px-3 py-2 font-display text-xs sm:text-sm font-bold uppercase tracking-wider text-[var(--text-ink)] no-underline"
+          >
+            Deck
+          </Link>
+          <Link
             href="/history"
-            className="retro-btn min-h-11 inline-flex items-center justify-center rounded-md bg-[var(--bg-surface-alt)] px-3 py-2 font-display text-xs sm:text-sm font-bold uppercase tracking-wider text-[var(--text-ink)] no-underline"
+            prefetch={true}
+            className="retro-btn min-h-11 inline-flex items-center justify-center rounded-[2px] bg-[var(--bg-surface-alt)] px-3 py-2 font-display text-xs sm:text-sm font-bold uppercase tracking-wider text-[var(--text-ink)] no-underline"
           >
             History
           </Link>

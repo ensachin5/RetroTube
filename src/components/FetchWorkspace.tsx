@@ -133,6 +133,11 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
   const autoFetchedInitialRef = useRef(false);
   const fetchAbortRef = useRef<AbortController | null>(null);
 
+  useEffect(() => {
+    void import("@/src/components/FormatResultsPanel");
+    void import("@/src/components/PlaylistPicker");
+  }, []);
+
   const videoGrouped = useMemo(
     () => groupVideoFormatsByResolution(result?.videoFormats ?? []),
     [result?.videoFormats],
@@ -194,11 +199,23 @@ export function FetchWorkspace({ initialUrl = "" }: FetchWorkspaceProps) {
         signal: controller.signal,
       });
 
-      const payload = (await response.json()) as FetchVideoResponseDto & ApiErrorPayload;
-      if (!response.ok) {
+      const rawText = await response.text();
+      let payload: (FetchVideoResponseDto & ApiErrorPayload) | null = null;
+      try {
+        payload = rawText ? (JSON.parse(rawText) as FetchVideoResponseDto & ApiErrorPayload) : null;
+      } catch {
+        payload = null;
+      }
+
+      if (!response.ok || !payload) {
+        const isTimeout = response.status === 504 || response.status === 408;
         setFetchError({
-          code: payload.error?.code ?? "INTERNAL_ERROR",
-          message: payload.error?.message ?? "Failed to fetch video metadata.",
+          code: payload?.error?.code ?? (isTimeout ? "TIMEOUT" : "INTERNAL_ERROR"),
+          message:
+            payload?.error?.message ??
+            (isTimeout
+              ? "Metadata fetch timed out on the server. Please retry."
+              : `Server returned HTTP ${response.status} while fetching metadata.`),
         });
         setResult(null);
         return;

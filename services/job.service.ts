@@ -144,13 +144,8 @@ class JobServiceImpl {
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly latestSnapshots = new Map<string, JobProgressEvent>();
   private readonly graceTimers = new Map<string, NodeJS.Timeout>();
-  private readonly enhancedJobIds = new Set<string>();
   private sweeperInterval: NodeJS.Timeout | null = null;
   private lastPersistedProgress = new Map<string, number>();
-
-  public markJobEnhanced(jobId: string): void {
-    this.enhancedJobIds.add(jobId);
-  }
 
   constructor() {
     this.emitter.setMaxListeners(100);
@@ -728,46 +723,16 @@ class JobServiceImpl {
     }
 
     if (job.needsMerge) {
-      const isEnhanced = this.enhancedJobIds.has(job.id);
-      this.enhancedJobIds.delete(job.id);
-
-      if (!isEnhanced) {
-        return this.executeMergedVideoJob({
-          job,
-          durationSec,
-          formats,
-          canonicalUrl,
-          tempDir,
-          finalOutputPath,
-          signal,
-          reportProgress,
-        });
-      }
-
-      const preEnhancePath = path.join(tempDir, `${job.id}.part.pre_enhance.mp4`);
-      const mergedParts = await this.executeMergedVideoJob({
+      return this.executeMergedVideoJob({
         job,
         durationSec,
         formats,
         canonicalUrl,
         tempDir,
-        finalOutputPath: preEnhancePath,
+        finalOutputPath,
         signal,
-        reportProgress: (pct, stage, extra) =>
-          reportProgress(pct * 0.55, stage, extra),
+        reportProgress,
       });
-
-      reportProgress(56, "converting");
-      await ffmpegService.enhanceVideoQuality({
-        inputPath: preEnhancePath,
-        outputPath: finalOutputPath,
-        durationSec,
-        signal,
-        onProgress: (ffPct) => {
-          reportProgress(56 + ffPct * 0.43, "converting");
-        },
-      });
-      return [...mergedParts, preEnhancePath];
     }
 
     reportProgress(0, "downloading");

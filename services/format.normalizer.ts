@@ -1,4 +1,5 @@
 import type { FormatRow, VideoRow } from "@/db/schema";
+export type { FormatRow };
 import type { FormatInsertInput } from "@/repositories/formats.repo";
 
 export interface RawYtDlpFormat {

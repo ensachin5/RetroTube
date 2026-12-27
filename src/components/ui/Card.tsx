@@ -23,7 +23,7 @@ export function Card({
   ...props
 }: CardProps) {
   return (
-    <div className={`rounded-lg ${TONE_CLASSES[tone]} ${className}`.trim()} {...props}>
+    <div className={`rounded-[2px] ${TONE_CLASSES[tone]} ${className}`.trim()} {...props}>
       {children}
     </div>
   );
